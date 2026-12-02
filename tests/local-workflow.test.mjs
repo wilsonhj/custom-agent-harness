@@ -278,3 +278,63 @@ test('default CLI execution fails closed when isolation is unavailable', async t
   assert.equal(fs.readFileSync(path.join(p.workspace, 'answer.txt'), 'utf8'), 'before\n');
   await assert.rejects(requestDecision(p.root, 'accept'), /not awaiting/);
 });
+
+test('review export is portable and pinned for failed, corrected and signed candidates', async t => {
+  for (const bad of [true, false]) {
+    const f = await completed(t, bad ? { worker: "fs.writeFileSync('answer.txt', 'wrong\\n');" } : {});
+    assert.equal(f.result.state, bad ? 'failed' : 'awaiting-decision', f.result.failure);
+    const exportCli = () => JSON.parse(execFileSync(process.execPath,
+      ['harness/local/cli.mjs', 'export-review', '--run', f.root], { encoding: 'utf8' }));
+    fs.writeFileSync(path.join(f.workspace, 'answer.txt'), 'edited after verification');
+    const snapshot = fs.readFileSync(path.join(f.root, 'run.json'));
+    const bundle = exportCli(), dir = path.dirname(bundle.index);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    assert.equal(bundle.classification, 'local-only');
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    const report = fs.readFileSync(bundle.index, 'utf8');
+    assert.ok(report.includes(f.result.candidateCommit));
+    assert.match(report, bad ? /verifier: exit 1/ : /Human review requested/);
+    assert.match(report, bad ? /reviewer: no completed job recorded/ : /<pre>pass<\/pre>/);
+    assert.match(fs.readFileSync(path.join(dir, 'candidate.patch.txt'), 'utf8'), bad ? /\+wrong/ : /\+after/);
+    for (const [, link] of report.matchAll(/href="([^"]+)"/g)) assert.ok(fs.statSync(path.join(dir, link)).isFile());
+    assert.deepEqual(fs.readFileSync(path.join(f.root, 'run.json')), snapshot);
+    if (!bad) {
+      git(f.workspace, 'restore', 'answer.txt');
+      const d = await requestDecision(f.root, 'reject');
+      await recordDecision(f.root, sign(f, d.file));
+      const signed = exportCli();
+      t.after(() => fs.rmSync(path.dirname(signed.index), { recursive: true, force: true }));
+      assert.match(fs.readFileSync(signed.index, 'utf8'), /Recorded local decision: reject by fixture/);
+    }
+    fs.writeFileSync(path.join(f.root, 'objects', status(f.root).handoff), 'damaged');
+    assert.throws(exportCli, /corrupt object/);
+  }
+});
+
+test('paired export demo uses the Linux sandbox and produces independent reports', async t => {
+  const cap = await doctor();
+  if (!cap.ok) { assert.notEqual(process.env.HARNESS_REQUIRE_SANDBOX, '1', cap.reason); return t.skip(cap.reason); }
+  const output = execFileSync(process.execPath, ['scripts/demo-review-export.mjs'], { encoding: 'utf8' });
+  for (const label of ['known-bad', 'corrected']) {
+    const line = output.split('\n').find(s => s.startsWith(label + ' '));
+    assert.ok(line);
+    const index = line.slice(label.length + 1);
+    t.after(() => fs.rmSync(path.dirname(index), { recursive: true, force: true }));
+    const report = fs.readFileSync(index, 'utf8');
+    assert.match(report, label === 'known-bad' ? /verifier: exit 1/ : /Human review requested/);
+  }
+});
+
+test('review export presents validated findings as text and keeps malformed output in logs', async t => {
+  for (const valid of [true, false]) {
+    const msg = '<script>example</script>';
+    const reviewer = valid ? "console.log(JSON.stringify({schemaVersion:1, verdict:'changes_requested',baseCommit:c.baseCommit,candidateCommit:c.candidateCommit,findings:[{severity:'high',message:'<script>example</script>'}]}))" : "console.log('<script>example</script>')";
+    const f = await completed(t, { reviewer });
+    assert.equal(f.result.state, 'failed');
+    const { index } = JSON.parse(execFileSync(process.execPath, ['harness/local/cli.mjs', 'export-review', '--run', f.root]));
+    t.after(() => fs.rmSync(path.dirname(index), { recursive: true, force: true }));
+    const report = fs.readFileSync(index, 'utf8');
+    assert.ok(!report.includes(msg));
+    assert.match(report, valid ? /high: &lt;script&gt;/ : /Reviewer output did not validate/);
+  }
+});

@@ -195,3 +195,10 @@ test as passing. Its one skip is the opposite-host test (namespace-unavailable b
 which passed locally. At that commit both environments reported 27 pass, 0 fail, 1
 host-specific skip; current counts are in the Verification table. The final follow-up also exercises the signed fixture decision after real sandbox
 execution and avoids duplicate feature-branch push/PR runs. Final-head CI remains the gate.
+
+## Local review export
+
+Assumption: this increment delivers the Linux pilot export and paired demonstration.
+The T13 mechanism remains an owner decision in the Rust packet. The export reads a
+single recorded manifest plus immutable objects and committed Git inputs. It writes a
+new private folder for local inspection, classified local-only under docs/security/data-egress.md.

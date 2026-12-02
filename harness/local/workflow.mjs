@@ -16,8 +16,8 @@ const gitEnv = { PATH: '/usr/bin:/bin', HOME: '/nonexistent', LANG: 'C.UTF-8',
 const gitArgs = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
   '-c', 'commit.gpgSign=false', '-c', 'submodule.recurse=false', '-c', 'diff.ignoreSubmodules=all',
   '-c', 'status.submoduleSummary=false', '-c', 'protocol.file.allow=never'];
-function gitRaw(repo, args, maxBuffer = 16 * 1024 * 1024) {
-  return execFileSync('/usr/bin/git', [...gitArgs, ...args], { cwd: repo, env: gitEnv, encoding: 'utf8', maxBuffer });
+function gitRaw(repo, args, maxBuffer = 16 * 1024 * 1024, encoding = 'utf8') {
+  return execFileSync('/usr/bin/git', [...gitArgs, ...args], { cwd: repo, env: gitEnv, encoding, maxBuffer });
 }
 export function git(repo, ...args) {
   return gitRaw(repo, args).trim();
@@ -35,6 +35,20 @@ function packetTree(repo, commit, packet) {
   const tree = git(repo, 'rev-parse', '--verify', '--end-of-options', `${commit}:${packet}`);
   invariant(git(repo, 'cat-file', '-t', tree) === 'tree', 'packet must be a directory in the commit');
   return tree;
+}
+
+// Export from recorded trees even if the checkout has moved since this run.
+export function reviewInputs(m) {
+  invariant(packetTree(m.repo, m.baseCommit, m.packet) === m.packetDigest, 'packet digest mismatch');
+  const read = name => gitRaw(m.repo, ['cat-file', 'blob', `${m.packetDigest}:${name}`], undefined, null);
+  const inputs = { requirements: read('requirements.md'), acceptance: read('acceptance-tests.md') };
+  if (m.candidateCommit) {
+    const diff = ['diff', '--no-ext-diff', '--no-textconv'];
+    const range = [m.baseCommit, m.candidateCommit, '--'];
+    inputs.summary = gitRaw(m.repo, [...diff, '--shortstat', ...range]).trim() || 'No changed files';
+    inputs.patch = gitRaw(m.repo, [...diff, '--binary', ...range], 256 * 1024 * 1024, null);
+  }
+  return inputs;
 }
 
 function validatePacket(workspace, packet) {
@@ -202,7 +216,7 @@ export async function prepare({ repo, packet, store, configFile }) {
   }
 }
 
-function reviewResult(stdout, m) {
+export function reviewResult(stdout, m) {
   const r = JSON.parse(stdout);
   invariant(r.schemaVersion === 1 && ['pass', 'changes_requested'].includes(r.verdict), 'invalid review verdict');
   invariant(r.baseCommit === m.baseCommit && r.candidateCommit === m.candidateCommit, 'review is for another commit');
