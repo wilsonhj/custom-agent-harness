@@ -10,6 +10,10 @@ const link = (name, label) => `<a href="${name}">${html(label)}</a>`;
 
 export function exportReview(root) {
   const m = status(root);
+  if (['awaiting-decision', 'decision-recorded'].includes(m.state)) {
+    invariant(m.evidence, 'decision state requires completed evidence');
+  }
+  invariant(Boolean(m.decision) === (m.state === 'decision-recorded'), 'decision record and state disagree');
   const inputs = reviewInputs(m);
   const parent = fs.realpathSync(os.tmpdir());
   invariant(!inside(m.store, parent) && !inside(m.repo, parent), 'temporary directory must be outside the run store and repository');

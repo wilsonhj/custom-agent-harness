@@ -299,6 +299,15 @@ test('review export is portable and pinned for failed, corrected and signed cand
     for (const [, link] of report.matchAll(/href="([^"]+)"/g)) assert.ok(fs.statSync(path.join(dir, link)).isFile());
     assert.deepEqual(fs.readFileSync(path.join(f.root, 'run.json')), snapshot);
     if (!bad) {
+      const manifest = path.join(f.root, 'run.json');
+      for (const [override, expected] of [
+        [{ evidence: null }, /decision state requires completed evidence/],
+        [{ state: 'decision-recorded' }, /decision record and state disagree/],
+      ]) {
+        fs.writeFileSync(manifest, json({ ...JSON.parse(snapshot), ...override }));
+        assert.throws(exportCli, expected);
+      }
+      fs.writeFileSync(manifest, snapshot);
       git(f.workspace, 'restore', 'answer.txt');
       const d = await requestDecision(f.root, 'reject');
       await recordDecision(f.root, sign(f, d.file));
