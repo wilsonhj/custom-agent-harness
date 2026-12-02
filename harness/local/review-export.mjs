@@ -55,7 +55,7 @@ export function exportReview(root) {
       }
     }
     let decision = 'No human decision requested for this state.';
-    if (m.state === 'awaiting-decision') decision = 'Human review requested: inspect this candidate and choose accept or reject.';
+    if (m.state === 'awaiting-decision') decision = 'Human review requested at export: accept or reject in the source workflow.';
     if (m.decision) {
       const d = object(root, m.decision);
       decision = 'Recorded local decision: ' + object(root, d.statement).decision + ' by ' + d.principal;
@@ -71,6 +71,7 @@ export function exportReview(root) {
 <p>${html(decision)}</p>${m.failure ? '<p>Controller failure: ' + html(m.failure) + '</p>' : ''}
 <p>${html(inputs.summary ?? 'No recorded candidate diff')} ${inputs.patch ? link('candidate.patch.txt', 'Inspect patch') : ''}</p>
 <p>${html(m.packet)} · ${link('requirements.txt', 'Requested behavior')} · ${link('acceptance.txt', 'Acceptance checks')}</p>
+<pre>${html(inputs.requirements.subarray(0, 512).toString().trim())}${inputs.requirements.length > 512 ? '…' : ''}</pre>
 <h2>Recorded executions</h2><ul>${rows.join('\n')}</ul>
 ${observation ? '<pre>' + html(observation) + '</pre>' : ''}
 <h2>Reviewer findings</h2><pre>${html(findings)}</pre><p>${refs.join(' · ')}</p></html>\n`);

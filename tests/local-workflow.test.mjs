@@ -314,13 +314,15 @@ test('review export is portable and pinned for failed, corrected and signed cand
 test('paired export demo uses the Linux sandbox and produces independent reports', async t => {
   const cap = await doctor();
   if (!cap.ok) { assert.notEqual(process.env.HARNESS_REQUIRE_SANDBOX, '1', cap.reason); return t.skip(cap.reason); }
-  const output = execFileSync(process.execPath, ['scripts/demo-review-export.mjs'], { encoding: 'utf8' });
+  const output = execFileSync('/bin/sh', ['-c', 'umask 002; exec "$@"', 'demo', process.execPath,
+    'scripts/demo-review-export.mjs'], { encoding: 'utf8' });
   for (const label of ['known-bad', 'corrected']) {
     const line = output.split('\n').find(s => s.startsWith(label + ' '));
     assert.ok(line);
     const index = line.slice(label.length + 1);
     t.after(() => fs.rmSync(path.dirname(index), { recursive: true, force: true }));
     const report = fs.readFileSync(index, 'utf8');
+    assert.match(report, /Synthetic demonstration/);
     assert.match(report, label === 'known-bad' ? /verifier: exit 1/ : /Human review requested/);
   }
 });
@@ -337,4 +339,23 @@ test('review export presents validated findings as text and keeps malformed outp
     assert.ok(!report.includes(msg));
     assert.match(report, valid ? /high: &lt;script&gt;/ : /Reviewer output did not validate/);
   }
+});
+
+test('review export refuses a recorded decision associated with another candidate', async t => {
+  const a = await completed(t), b = await completed(t);
+  for (const f of [a, b]) {
+    const request = await requestDecision(f.root, 'reject');
+    await recordDecision(f.root, sign(f, request.file));
+  }
+  const first = status(a.root), second = status(b.root);
+  const d = object(a.root, first.decision);
+  for (const ref of [first.decision, d.statement, d.signature, d.verification]) {
+    fs.copyFileSync(path.join(a.root, 'objects', ref), path.join(b.root, 'objects', ref));
+  }
+  const manifest = path.join(b.root, 'run.json');
+  const m = JSON.parse(fs.readFileSync(manifest));
+  assert.notEqual(first.id, second.id);
+  fs.writeFileSync(manifest, json({ ...m, decision: first.decision }));
+  assert.throws(() => execFileSync(process.execPath,
+    ['harness/local/cli.mjs', 'export-review', '--run', b.root]), /recorded decision does not match/);
 });

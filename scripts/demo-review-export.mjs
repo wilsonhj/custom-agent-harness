@@ -7,6 +7,8 @@ import { doctor } from '../harness/local/sandbox.mjs';
 import { git, prepare, run } from '../harness/local/workflow.mjs';
 import { exportReview } from '../harness/local/review-export.mjs';
 
+// All synthetic controller inputs must stay private even on group-sharing hosts.
+process.umask(process.umask() | 0o077);
 const capability = await doctor();
 if (!capability.ok) throw new Error(capability.reason);
 const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'harness-demo-'));
@@ -16,7 +18,7 @@ try {
   fs.mkdirSync(packetDir, { recursive: true });
   fs.mkdirSync(toolsDirectory);
   for (const [name, content] of Object.entries({
-    'requirements.md': 'The greeting file contains hello followed by a newline.',
+    'requirements.md': 'Synthetic demonstration. The greeting file must contain hello followed by a newline. The reviewer is a fixed fixture. The demo discards its source runs after export.',
     'acceptance-tests.md': 'Read greeting.txt and compare its bytes with hello followed by one newline.',
     'design.md': 'A single text file.', 'tasks.json': '[]', 'handoff.md': 'Review the candidate greeting.',
   })) fs.writeFileSync(path.join(packetDir, name), content + '\n');

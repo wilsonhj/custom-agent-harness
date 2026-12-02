@@ -356,7 +356,10 @@ export function status(root) {
   if (m.evidence) verifiedEvidence(root, m);
   if (m.decision) {
     const d = object(root, m.decision);
-    get(root, d.statement); get(root, d.signature); get(root, d.verification);
+    const bytes = get(root, d.statement);
+    const statement = JSON.parse(bytes);
+    invariant(bytes.equals(Buffer.from(json(decisionStatement(m, statement.decision)))), 'recorded decision does not match run and evidence');
+    get(root, d.signature); get(root, d.verification);
   }
   return { root, ...m };
 }

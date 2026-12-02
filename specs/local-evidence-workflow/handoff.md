@@ -202,3 +202,17 @@ Assumption: this increment delivers the Linux pilot export and paired demonstrat
 The T13 mechanism remains an owner decision in the Rust packet. The export reads a
 single recorded manifest plus immutable objects and committed Git inputs. It writes a
 new private folder for local inspection, classified local-only under docs/security/data-egress.md.
+
+The CLI command is `export-review --run <run>`. The report is a snapshot. It uses the
+recorded Git trees even if the candidate checkout subsequently changes. The paired Linux
+demo retains both private exports after removing its synthetic run store. Independent
+review identified a decision-record mix-up, inherited group-writable demo permissions,
+and unclear synthetic provenance. The fixes check the canonical decision against the
+run, tighten the demo umask, and identify the fixture in the report.
+
+Node 24.0.2 on macOS passed syntax checks and three focused export tests. The paired
+Bubblewrap demo requires Linux. Before the final regression was added, the local full
+suite returned 89 passed, 3 failed and 3 skipped. The failures were the existing
+output-limit signal error and two Linux-only isolation expectations. The supported
+Linux test gate and logs are attached to PR #29. Next action: inspect the failed and
+corrected reports during PR review.
