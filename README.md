@@ -33,6 +33,10 @@ HARNESS_REQUIRE_SANDBOX=1 npm test
 
 To prepare an actual pilot run, follow [operator configuration, execution, and human signing](docs/local-workflow.md). The controller installation, tools, configuration, signer list, and run store have separate trust requirements; the guide supplies the complete procedure. A fixture reviewer demonstrates the transport contract, not AI review quality. A signed local review attestation does not approve a production release or change task-phase state.
 
+To see what a reviewer receives, run `node scripts/demo-review-export.mjs` on Linux.
+It produces one failed candidate and one corrected candidate with local HTML reports.
+See [exporting a candidate for review](docs/local-workflow.md#export-a-candidate-for-review).
+
 ## Inspect and test the Rust spine
 
 This review branch contains the first Rust CLI slice. It implements task creation,

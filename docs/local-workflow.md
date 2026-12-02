@@ -231,3 +231,23 @@ If namespaces are blocked, it explicitly skips and the denial test verifies the 
 does not run an unisolated worker. Set HARNESS_REQUIRE_SANDBOX=1 for a release gate.
 
 Research and implementation decisions: `specs/local-evidence-workflow/design.md`.
+
+## Export a candidate for review
+
+From the controller installation run `node harness/local/cli.mjs export-review --run /absolute/controller-state/RUN_ID`.
+Open the printed `index` path locally. Keep the whole folder together. It contains the
+requirements and acceptance checks from the recorded base, a diff of the recorded candidate,
+each completed job and both output streams, reviewer findings, the controller handoff and
+any recorded decision. The verifier exit status applies to the command as a whole.
+An absent job has no recorded result. A successful export exits zero even for a failed run.
+
+The exporter reads one manifest snapshot, rehashes the referenced evidence and requires the
+source Git object database to still contain the recorded trees. It creates a private folder
+in the system temporary directory. Treat the entire folder as local-only, including copied
+patches and logs, under [the egress policy](security/data-egress.md). Review the original
+evidence and use the existing signing flow for a decision. Delete the exported copy when done.
+
+On a supported Linux host, run `node scripts/demo-review-export.mjs` for a paired example.
+Both runs start at the same base and use the same check. The known-bad candidate writes
+`helo` and fails verification. The corrected candidate writes `hello` and reaches human
+review. The command prints both local report paths and removes its synthetic run store.

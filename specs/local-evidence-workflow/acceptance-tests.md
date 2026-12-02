@@ -12,3 +12,7 @@
 
 Every actual result and limitation is recorded in handoff.md. Test-only injected execution
 is used for deterministic orchestration tests; the CLI never exposes an unsandboxed mode.
+
+- `export-review` reads the pinned commit after the checkout changes, includes verifier
+  failure or signed decision evidence, renders reviewer text literally and rejects damaged
+  artifacts. The paired Linux demo exercises a failed and a corrected run using Bubblewrap.
