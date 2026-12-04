@@ -928,3 +928,110 @@ Exact next action (updated 2026-11-20): #25 and #18 are merged (`main` at `483f6
 human reviews the three decisions above against `main`; the current overall next action is
 under "Exact next action" earlier in this file. Containment stays disabled, and no phase or
 release approval is implied.
+
+## Issue 23 (rest): run login without a refresh token; scanner rules (2026-12-02)
+
+Branch `fix/23-run-credential` (base `origin/main` `c663e6e`). Author: Claude Code subagent
+session. Scope: the two items the owner left open on #23 after #25.
+
+Codex facts relied on, read from openai/codex at `b016cd1847` (reference clone, not built or
+run; whether that commit matches tested 0.166.0/0.169.0 is not established):
+
+- `login/src/token_data.rs` `TokenData`: `refresh_token: String` (required, any string,
+  `""` included); `decode_jwt_payload` needs three non-empty dot-separated parts and decodes
+  the payload as unpadded base64url; `parse_jwt_expiration` reads `exp` as `Option<i64>`.
+- `login/src/auth/manager.rs`: `auth()` (2703) refreshes proactively only when
+  `proactive_refresh_reason` (3660) says so: access-token `exp <= now + 5 min`
+  (`CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES`, 233); only if `exp` cannot be read does it
+  fall back to `last_refresh` older than 8 days. A failed refresh is logged and the cached
+  login is returned (2711-2715), so startup does not abort. Refresh goes to
+  `auth.openai.com/oauth/token` (241), which the Codex egress allowlist does not include.
+- Consumers that need a non-empty refresh token: `codex doctor` (reports "missing a refresh
+  token"), revoke on logout (falls back to the access token), and EMA/MCP account grants
+  (`codex-mcp/src/ema_account.rs`, `manager.rs:2910`). None is used by `codex exec` with
+  `{"mcpServers":{}}`, as far as the source shows.
+- OpenAI/GitHub key prefixes: Codex's own credential broker
+  (`network-proxy/src/credential_broker/providers/openai.rs`, `github.rs`).
+
+Changes:
+
+- Exec `secretscan.rs` (dc37cbb): rule `assigned-secret` for `KEY=value`, `key = "value"`,
+  `key: value`, `key := "value"` where the key ends in `apikey`, `token`, `secret`,
+  `secretkey`, `accesskey`, `privatekey`, `authkey`, `signingkey`, `password`, `passwd`
+  (case/`_`/`-`/`.` ignored) and the value is 20+ token chars with a letter and a digit;
+  `json-token` also covers quoted keys with those endings; `openai-key` (`sk-svcacct-`,
+  `sk-admin-`, bare `sk-`), `github-token` adds `ghu_`, `ghs_`, `ghr_`. One hit per key.
+- Exec `secretscan.rs` (662ed61), from a security review during this session: the scan is
+  linear in the line length. The assignment scan skips separators inside an unquoted value
+  it has read (except the last); the jwt rule (from #25) skips `eyJ` inside a header run it
+  has read; the duplicate check looks only at the current line's hits. Before: 2 MiB of
+  `token=` took over 30 s. The prefix, AKIA and JSON-key rules were already linear.
+- Core: `FailureCode::LoginExpired` (`login_expired`), an infrastructure failure.
+- Engine `codex_login.rs` + `worker.rs` (2757a7b): the run's `auth.json` copy has
+  `tokens.refresh_token = ""`, everything else kept. A ChatGPT login of another shape is
+  refused (never copied raw); an API-key login (no `tokens`) is copied unchanged. The run is
+  refused with `login_expired` when the access token's `exp <= now + run deadline + 5 min +
+  60 s`; the run note says to run `eng login codex` and carries `exp` only. A malformed login
+  fails with `spawn_error` and a note. No run home is left behind on either refusal.
+
+Assumptions (record, not verified):
+
+- **Codex starts and runs with `"refresh_token": ""`. Not live-checked.** The source above
+  says it deserialises, makes no refresh attempt while `exp` is more than 5 minutes away,
+  and survives a failed refresh. Owner: confirm on a tested version with a throwaway
+  login (`codex exec` on a trivial prompt with the blanked copy as `CODEX_HOME/auth.json`).
+- How long a ChatGPT access token lives is unknown here (no real token was decoded). Today
+  every run already depends on the access token from `eng login codex` (no run can refresh
+  and the copy is discarded), so this check fails early what would have failed mid-run. If
+  tokens are short-lived, `eng login codex` will be needed often; `eng doctor` could report
+  the login's `exp` (follow-up).
+- A login whose `exp` cannot be read the way Codex reads it is refused, though Codex itself
+  would fall back to the 8-day `last_refresh` schedule.
+- Design §4 row 6 and the anti-goal "The harness storing, copying or forwarding a
+  subscription login token" were already in tension with #25's per-run copy. This change
+  reads and rewrites the login in memory to copy less; it stores and forwards nothing new.
+  Owner decision whether the per-run copy is acceptable until the credential broker exists.
+
+Not done, follow-ups (out of scope for this change):
+
+- Value-matching the run's exact token in the diff: the only secret left in the run copy is
+  the access token, a JWT the `jwt` rule already catches when copied verbatim; matching
+  transformed copies needs its own design, and checking at checkpoint time would need the
+  harness to re-read the login. Transcripts are not scanned at all today.
+- Other credential fields in `auth.json` (`OPENAI_API_KEY`, `agent_identity`,
+  `personal_access_token`, Bedrock keys) are copied as they are.
+- Credential broker in `egress.rs` (removes the access token from the sandbox too).
+- Removing `com.apple.SecurityServer` from non-Claude sandbox profiles (needs a TLS probe).
+- Claude's shared `runtimes/claude` read (cross-task exposure, unchanged).
+- Typed environment refactor; symlink-following in `private_dir` and the `mcp.json` write.
+- `agent_run`'s handling of the two refusals is not exercised by a test: `agent_run` returns
+  `containment_unavailable` before it reaches them (R-11). `run_codex_home` is unit-tested.
+
+Tests and mutation checks (each mutation applied alone, test run, reverted):
+
+| Test | Mutations that fail it |
+|---|---|
+| `secret_scan_flags_env_toml_yaml_and_code_assignments` | no assigned-secret push; quoted-key JSON reported as assigned-secret; no Go `:=` key adjust; drop `signingkey`; skip the last separator of a value too |
+| `secret_scan_ignores_assignments_that_are_not_credentials` | no comparison guard; no unquoted-value terminator; no digit requirement; bare `key` ending; quoted value need not close |
+| `secret_scan_flags_openai_and_github_key_prefixes_once_each` | no specific-`sk-` exclusion; drop `ghs_` |
+| `secret_scan_does_not_flag_words_ending_in_sk_dash` | bare `sk-` not anchored to a word start |
+| `secret_scan_is_linear_on_pathological_lines` | per-separator rescan; jwt rescan; duplicate check over all hits |
+| `classify_maps_outcomes_to_termination_reasons` (extended) | `login_expired` as a policy violation |
+| `codex_login::tests::*` (6) | keep refresh token; `<` for `<=`; no refresh window; null `tokens` refused; empty signature, padding, `exp` past 9999, missing refresh token accepted; `exp` not checked |
+| `worker::tests::codex_home::*` (10, 2 new) | keep refresh token; raw copy on a login error; leak the home on a login error |
+
+Two mutations survived and were reverted as no-ops rather than kept untested: capping the
+prefix/AKIA run reads and the JSON value read (a long run passes and stops the search).
+
+Verification (Rust 1.99.1, macOS): `cargo fmt --check` pass; `cargo clippy --workspace
+--all-targets -- -D warnings` pass; `node scripts/check-deps.mjs` ok; `cargo test
+--workspace` 288 passed, 0 failed, 35 ignored (baseline on `c663e6e`: 275/0/35; exec
+`--test workspace` 41 -> 46, engine lib 26 -> 34). New tests run 10 times in parallel
+(`--test-threads=8`), all green. `npm test` not run: no JavaScript changed.
+`cargo test -p harness-exec -p harness-engine` rerun twice more: 136 passed, 0 failed, 35
+ignored each time. `ENG_BIN=target/debug/eng node --test conformance/cases/*.test.mjs`
+(Node 22.23.2): 14 tests, 9 pass, 0 fail, 5 skipped under R-11 (same as recorded for #20-#24).
+
+Exact next action: owner reviews `fix/23-run-credential` (3 commits on `c663e6e`), runs
+the live check above (Codex with a blanked refresh token), and decides whether #23 closes
+with the follow-ups filed separately or stays open for the credential broker.
