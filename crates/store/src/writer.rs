@@ -79,7 +79,8 @@ fn effect_kind(spec: &EffectSpec) -> &'static str {
 fn max_attempts(spec: &EffectSpec) -> u32 {
     match spec {
         EffectSpec::Verify { max_attempts, .. } => u32::from(*max_attempts).max(1),
-        EffectSpec::AgentRun { .. } | EffectSpec::Checkpoint { .. } => 1,
+        EffectSpec::Checkpoint { .. } => u32::from(harness_core::policy::CHECKPOINT_MAX_ATTEMPTS),
+        EffectSpec::AgentRun { .. } => 1,
     }
 }
 
