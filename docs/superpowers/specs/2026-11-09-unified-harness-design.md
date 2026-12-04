@@ -184,7 +184,7 @@ the task is created.
 | Agent run | Fail with `LostOnRestart`; obtain `TreeGone` under section 6.2 before resetting to the last checkpoint; stop for the human, retaining the lock if cleanup cannot be proved |
 | Verification command | Obtain `TreeGone` under section 6.2 before retrying up to its attempt limit; retain the lock and stop if cleanup cannot be proved |
 | External read (logs, search) | Retry up to its attempt limit |
-| Checkpoint commit | Safe to repeat: commit time is fixed in the intent and the ref update is compare-and-swap |
+| Checkpoint commit | Repeat once (2 attempts): commit time is fixed in the intent and the ref update is compare-and-swap, so a re-run gives the same SHA. A crash on the last attempt fails with `LostOnRestart` and stops for the human without resetting the worktree, which holds the only copy of the work. A refused checkpoint is recorded before its worktree is reset, so a crash cannot turn the refusal into an empty commit |
 
 ### 5.5 Client path
 

@@ -632,3 +632,189 @@ async fn crash_between_verify_release_and_outcome_retries_the_verification() {
         assert_eq!(row.attempt, 1);
     });
 }
+
+// ---------------- PROPOSED TESTS (scratch copy) ----------------
+
+/// The implementer finished (store-seeded) and its checkpoint is `started` after `runs` runs.
+async fn checkpoint_started(
+    cfg: &EngineConfig,
+    f: &Fixture,
+    runs: u32,
+) -> (TaskId, PathBuf, EffectId) {
+    let pipeline_toml = default_pipeline();
+    let id = prepared(cfg, f, &pipeline_toml).await;
+    let ws = harness_exec::workspace::create(&f.repo, &id, &f.base, &f.state.join("worktrees"))
+        .await
+        .unwrap();
+    let cp = with_store(f, |s| {
+        implementer_finished(s, &id, &ws.path, &pipeline_toml);
+        let cp = s.pending_effects().unwrap()[0].clone();
+        assert!(matches!(cp.spec, EffectSpec::Checkpoint { .. }));
+        for i in 0..runs {
+            if i > 0 {
+                s.mark_effect(&cp.effect, OutboxState::Intended, None)
+                    .unwrap();
+            }
+            s.mark_effect(&cp.effect, OutboxState::Starting, None)
+                .unwrap();
+            s.mark_effect(&cp.effect, OutboxState::Started, None)
+                .unwrap();
+        }
+        cp.effect
+    });
+    (id, ws.path, cp)
+}
+
+#[tokio::test]
+async fn started_checkpoint_with_a_run_left_is_rerun_within_its_attempts() {
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let (id, _ws, cp) = checkpoint_started(&cfg, &f, 1).await;
+    drop(reopen_engine(&cfg).await);
+    let row = outbox(&f, &cp);
+    assert_eq!(
+        (row.state, row.attempt, row.max_attempts),
+        (OutboxState::Intended, 1, 2)
+    );
+    let engine = reopen_engine(&cfg).await;
+    let t = engine
+        .run_until_idle(&id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(t.checkpoints.len(), 1);
+    drop(engine);
+    let row = outbox(&f, &cp);
+    assert_eq!((row.state, row.attempt), (OutboxState::Done, 2));
+    assert!(row.attempt <= row.max_attempts);
+}
+
+#[tokio::test]
+async fn started_checkpoint_on_its_last_attempt_stops_for_the_human_and_keeps_the_work() {
+    use harness_core::decide::Command;
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let (id, ws, cp) = checkpoint_started(&cfg, &f, 2).await;
+    let engine = reopen_engine(&cfg).await;
+    let t = engine.task(&id).unwrap().unwrap();
+    assert_eq!(
+        t.run,
+        StageRunState::AwaitingHuman {
+            gate: HumanGate::LostOnRestart
+        }
+    );
+    assert!(t.checkpoints.is_empty());
+    assert!(
+        ws.join("feature.txt").exists(),
+        "the implementer's work is not reset"
+    );
+    drop(engine);
+    let row = outbox(&f, &cp);
+    assert_eq!(
+        (row.state, row.attempt, row.max_attempts),
+        (OutboxState::Done, 2, 2)
+    );
+    // A second restart re-runs nothing.
+    let engine = reopen_engine(&cfg).await;
+    // `run` re-issues the checkpoint (not the implementer), which commits the kept work.
+    let receipt = engine
+        .submit(envelope(
+            &id,
+            human(),
+            Command::Run {
+                key: harness_core::ids::IdempotencyKey::new("rerun-cp"),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(receipt.accepted, "{:?}", receipt.rejection);
+    let t = engine
+        .run_until_idle(&id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(t.checkpoints.len(), 1);
+    let files = tgit(
+        &ws,
+        &[
+            "show",
+            "--name-only",
+            "--format=",
+            t.checkpoints[0].commit.as_str(),
+        ],
+    );
+    assert_eq!(files.trim(), "feature.txt");
+    assert!(
+        intended(&engine, is_implementer).len() == 1,
+        "the implementer was not replayed"
+    );
+}
+
+#[tokio::test]
+async fn crash_after_checkpoint_commit_reruns_to_the_same_sha() {
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let (id, _ws, _cp) = checkpoint_started(&cfg, &f, 0).await;
+    crash_child(&cfg, &id, "checkpoint:after_commit");
+    let before = tgit(&f.repo, &["rev-parse", &cp_ref(&id, 1)]);
+    let engine = reopen_engine(&cfg).await;
+    let t = engine
+        .run_until_idle(&id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(t.checkpoints.len(), 1);
+    assert_eq!(t.checkpoints[0].commit.as_str(), before);
+    assert_eq!(tgit(&f.repo, &["rev-parse", &cp_ref(&id, 1)]), before);
+}
+
+fn plant_secret(ws: &Path) {
+    let secret = format!("token = ghp_{}\n", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    std::fs::write(ws.join("feature.txt"), secret).unwrap();
+}
+
+#[tokio::test]
+async fn crash_before_a_failed_checkpoint_is_recorded_fails_it_again() {
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let (id, ws, _cp) = checkpoint_started(&cfg, &f, 0).await;
+    plant_secret(&ws);
+    crash_child(&cfg, &id, "checkpoint:failed_before_record");
+    let engine = reopen_engine(&cfg).await;
+    let t = engine
+        .run_until_idle(&id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        t.run,
+        StageRunState::Failed {
+            code: harness_core::outcome::FailureCode::SecretInDiff
+        }
+    );
+    assert!(
+        t.checkpoints.is_empty(),
+        "no empty checkpoint stands in for the refused one"
+    );
+    assert!(
+        !ws.join("feature.txt").exists(),
+        "the candidate is discarded once recorded"
+    );
+}
+
+#[tokio::test]
+async fn crash_after_a_failed_checkpoint_is_recorded_leaves_the_task_failed() {
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let (id, ws, _cp) = checkpoint_started(&cfg, &f, 0).await;
+    plant_secret(&ws);
+    crash_child(&cfg, &id, "checkpoint:failed_after_record");
+    let engine = reopen_engine(&cfg).await;
+    let t = engine
+        .run_until_idle(&id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        t.run,
+        StageRunState::Failed {
+            code: harness_core::outcome::FailureCode::SecretInDiff
+        }
+    );
+    assert!(t.checkpoints.is_empty());
+}

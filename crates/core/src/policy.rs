@@ -11,6 +11,9 @@ pub const DEFAULT_SEVERITY_THRESHOLD: Severity = Severity::High;
 pub const DEFAULT_REVIEW_CHUNK_MAX_LINES: u32 = 400;
 /// Attempts per verification command (a crash mid-command is retried once; design §5.4).
 pub const VERIFY_MAX_ATTEMPTS: u8 = 2;
+/// Runs per checkpoint before a restart stops for the human (`LostOnRestart`): the first run
+/// and one automatic re-run after a restart (design §5.4).
+pub const CHECKPOINT_MAX_ATTEMPTS: u8 = 2;
 
 /// The model family behind a runtime. Core cannot depend on `harness-adapters`, where each
 /// adapter's `Capabilities.model_family` lives, so the mapping is repeated here; the adapters

@@ -758,7 +758,24 @@ impl Engine {
             }
         };
         match finish {
-            Finish::Outcome(outcome) => self.record_outcome(&row.effect, &row.task, outcome).await,
+            Finish::Outcome(outcome) => {
+                let discard = matches!(
+                    (&row.spec, &outcome),
+                    (
+                        EffectSpec::Checkpoint { .. },
+                        EffectOutcome::Checkpoint {
+                            outcome: RunOutcome::Failed { .. },
+                            ..
+                        }
+                    )
+                );
+                self.record_outcome(&row.effect, &row.task, outcome).await?;
+                if discard {
+                    failpoint("checkpoint:failed_after_record");
+                    self.discard_candidate(&row, &task).await;
+                }
+                Ok(())
+            }
             Finish::Stuck => Err(EngineError::KillFailed {
                 task: row.task.clone(),
             }),
@@ -1341,6 +1358,23 @@ impl Engine {
         Ok(Finish::Outcome(EffectOutcome::Verify { outcome, evidence }))
     }
 
+    /// Best effort: resets the worktree of a recorded failed checkpoint to its parent.
+    async fn discard_candidate(&self, row: &OutboxRow, task: &Task) {
+        let EffectSpec::Checkpoint {
+            expected_parent, ..
+        } = &row.spec
+        else {
+            return;
+        };
+        let Some(proof) = self.take_proof(&task.id) else {
+            return;
+        };
+        if let Ok(ws) = self.workspace(task).await {
+            let _ = workspace::reset_to(&ws, expected_parent, &proof).await;
+        }
+        self.keep_proof(&task.id, proof);
+    }
+
     async fn checkpoint(&self, row: &OutboxRow, task: &Task) -> Result<Finish, EngineError> {
         let EffectSpec::Checkpoint {
             effect,
@@ -1398,8 +1432,11 @@ impl Engine {
                 })
             }
             Err(code) => {
-                // SecretInDiff, GitMetadataTouched, ...: the candidate is not kept.
-                let _ = workspace::reset_to(ws, parent, proof).await;
+                // SecretInDiff, GitMetadataTouched, ...: the candidate is not kept, but it is
+                // discarded only after this failure is recorded (`run_effect`). Resetting here
+                // first would let a crash before the record re-run on a clean worktree and
+                // commit an empty checkpoint as a success.
+                failpoint("checkpoint:failed_before_record");
                 Ok(EffectOutcome::Checkpoint {
                     outcome: RunOutcome::Failed { code },
                     commit: None,

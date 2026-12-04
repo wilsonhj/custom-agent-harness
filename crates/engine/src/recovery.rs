@@ -5,7 +5,7 @@
 //! |---|---|---|---|
 //! | `intended` | run normally | run normally | run normally |
 //! | `starting` | nothing ran (the shim saw EOF): back to `intended`, attempt uncounted | same | same |
-//! | `started` | kill the recorded tree (or take the reap the store recorded when the run's lock was released), then `Failed{LostOnRestart}`, worktree reset to the run's base | kill, then re-run if attempts remain, else `Failed{LostOnRestart}` | re-run (same author time and compare-and-swap ref give the same commit) |
+//! | `started` | kill the recorded tree (or take the reap the store recorded when the run's lock was released), then `Failed{LostOnRestart}`, worktree reset to the run's base | kill, then re-run if attempts remain, else `Failed{LostOnRestart}` | re-run if attempts remain (same author time and compare-and-swap ref give the same commit), else `Failed{LostOnRestart}` with the worktree kept |
 //!
 //! A tree that cannot be confirmed dead leaves the row `started` and the worktree locked; the
 //! task then waits for a human (`run_until_idle` reports `WorkspaceLocked`).
@@ -137,11 +137,21 @@ impl Engine {
                 }
             }
             EffectSpec::Checkpoint { .. } => {
-                if let Some(proof) = proof {
-                    self.keep_proof(&row.task, proof);
+                // A checkpoint records no process, so `proof` is always None here. The worktree
+                // is never reset: it holds the implementer's only copy of the work.
+                if row.attempt < row.max_attempts {
+                    self.store
+                        .mark_effect(&row.effect, OutboxState::Intended, None)?;
+                } else {
+                    let outcome = EffectOutcome::Checkpoint {
+                        outcome: RunOutcome::Failed {
+                            code: FailureCode::LostOnRestart,
+                        },
+                        commit: None,
+                        diff: None,
+                    };
+                    self.record_outcome(&row.effect, &row.task, outcome).await?;
                 }
-                self.store
-                    .mark_effect(&row.effect, OutboxState::Intended, None)?;
             }
         }
         Ok(())

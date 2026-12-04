@@ -928,3 +928,54 @@ Exact next action (updated 2026-11-20): #25 and #18 are merged (`main` at `483f6
 human reviews the three decisions above against `main`; the current overall next action is
 under "Exact next action" earlier in this file. Containment stays disabled, and no phase or
 release approval is implied.
+
+## Checkpoint after a restart: bounded re-run, then the human (2026-12-02)
+
+Branch `fix/checkpoint-restart-rule`, from `origin/main` `c663e6e`. The owner asked for a
+researched rule for a checkpoint that was `started` when the engine stopped.
+
+Problems on `c663e6e`:
+- A started checkpoint went back to `intended` on every recovery, with no attempt check
+  (`recovery.rs`), against `max_attempts = 1` (`writer.rs`). A crash-looping engine grew the
+  attempt count without bound and never stopped for a human.
+- A refused checkpoint (`SecretInDiff`, `GitMetadataTouched`) reset the worktree *before*
+  the refusal was recorded. A crash between the two re-ran the checkpoint on a clean
+  worktree, so it committed an empty checkpoint as a success and the task went on to
+  verification with the implementer's work lost. Reproduced in a scratch clone before the
+  fix.
+
+Rule (design §5.4 updated):
+1. `policy::CHECKPOINT_MAX_ATTEMPTS = 2`: the first run plus one automatic re-run after a
+   restart. A re-run is safe on the success path: fixed author time and a compare-and-swap
+   ref give the same SHA.
+2. A started checkpoint on its last attempt records `Failed{LostOnRestart}` and keeps the
+   worktree (it holds the only copy of the work). That opens the existing `LostOnRestart`
+   gate; `run` re-issues the same checkpoint, not the implementer.
+3. A failed checkpoint is recorded first and its candidate discarded after
+   (`run_effect` → `discard_candidate`, best effort). Failpoints
+   `checkpoint:failed_before_record` and `checkpoint:failed_after_record` cover both sides.
+   Residual: a crash between the record and the discard leaves the uncommitted candidate in a
+   `Failed` task's worktree; it stays local and no ref is made.
+
+No schema change. Rows already `started` with `max_attempts = 1` now take the gate instead of
+re-running, which is the conservative direction. A store-wide `attempt <= max_attempts` check
+would still need a data-only migration for old `done` rows (attempt 2, max 1).
+
+Tests (`crates/engine/tests/recovery.rs`, store-seeded, not R-11-ignored): a re-run within
+attempts; last attempt stops for the human and keeps the work; a crash after the commit
+re-runs to the same SHA; a crash before a refusal is recorded still ends `SecretInDiff` with
+no checkpoint; a crash after it is recorded leaves the task failed. The four behavioural tests
+failed before the fix. Mutation checked by hand: putting the reset back before the record
+fails `crash_before_a_failed_checkpoint_is_recorded_fails_it_again`; the researching agent
+also killed checkpoint max back to 1, the recovery guard forced true, `SpawnError` in place of
+`LostOnRestart`, a time-dependent commit message, and dropping the post-record discard.
+The old ignored `crash_during_checkpoint_yields_same_commit_sha` is now covered by
+`crash_after_checkpoint_commit_reruns_to_the_same_sha` and can be deleted.
+
+Validation: `cargo fmt --check` ok; `cargo clippy --workspace --all-targets -- -D warnings`
+ok (also with `harness-engine/failpoints`); `cargo test --workspace` 280 passed, 0 failed,
+35 ignored (baseline 275/0/35); the checkpoint recovery tests 10 parallel runs, all green.
+
+Exact next action: the owner reviews `fix/checkpoint-restart-rule` and pushes it (pushing was
+blocked for the agent in this session). Then decide whether to enforce `attempt <=
+max_attempts` store-wide, with the data-only migration.
