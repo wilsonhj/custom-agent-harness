@@ -27,6 +27,7 @@ use harness_exec::{LaunchPlan, TreeGone};
 use harness_store::{OutboxRow, OutboxState, ProcessRecord};
 use tokio_util::sync::CancellationToken;
 
+use crate::codex_login::{self, RunLoginError};
 use crate::{Engine, EngineConfig, EngineError, failpoint, new_id, now};
 
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -178,14 +179,34 @@ impl Drop for RunCodexHome {
     }
 }
 
-/// Creates `<request>/codex-home` (mode 0700) holding only a copy of `<shared>/auth.json`
-/// (mode 0600), if the shared login directory has one. Codex reads its login from
-/// `CODEX_HOME/auth.json` (openai/codex `AuthCredentialsStoreMode::File`, the default), so the
-/// run still sees its own copy; what it no longer sees is the shared directory every task and
-/// role uses. Whatever is at the path already (a stale home, a planted symlink) is removed
-/// first, without following a symlink, and [`copy_login`] refuses a symlinked source or
-/// destination. Any error after the home exists removes it again.
-pub(crate) fn run_codex_home(shared: &Path, request: &Path) -> Result<RunCodexHome, EngineError> {
+/// Why a run's `CODEX_HOME` could not be made. Neither variant carries any part of a token.
+#[derive(Debug)]
+pub(crate) enum CodexHomeError {
+    Io(std::io::Error),
+    Login(RunLoginError),
+}
+
+impl From<std::io::Error> for CodexHomeError {
+    fn from(e: std::io::Error) -> Self {
+        CodexHomeError::Io(e)
+    }
+}
+
+/// Creates `<request>/codex-home` (mode 0700) holding only the run's copy of
+/// `<shared>/auth.json` (mode 0600), if the shared login directory has one. Codex reads its
+/// login from `CODEX_HOME/auth.json` (openai/codex `AuthCredentialsStoreMode::File`, the
+/// default), so the run still sees its own copy; what it no longer sees is the shared
+/// directory every task and role uses, or the refresh token: the copy is
+/// [`codex_login::run_login`]'s, which also refuses a login whose access token Codex would try
+/// to refresh before the Unix second `needed_until`. Whatever is at the path already (a stale
+/// home, a planted symlink) is removed first, without following a symlink, and [`copy_login`]
+/// refuses a symlinked source or destination. Any error after the home exists removes it
+/// again.
+pub(crate) fn run_codex_home(
+    shared: &Path,
+    request: &Path,
+    needed_until: i64,
+) -> Result<RunCodexHome, CodexHomeError> {
     use std::os::unix::fs::DirBuilderExt as _;
     let home = request.join("codex-home");
     match fs::symlink_metadata(&home) {
@@ -197,20 +218,24 @@ pub(crate) fn run_codex_home(shared: &Path, request: &Path) -> Result<RunCodexHo
     fs::DirBuilder::new().mode(0o700).create(&home)?;
     // From here on, an error return drops the guard, which removes the home.
     let guard = RunCodexHome(home);
-    match copy_login(&shared.join("auth.json"), &guard.path().join("auth.json")) {
+    match copy_login(
+        &shared.join("auth.json"),
+        &guard.path().join("auth.json"),
+        needed_until,
+    ) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(CodexHomeError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     Ok(guard)
 }
 
-/// Copies the login file `src` to a new file `dst` (mode 0600). Neither may be a symlink:
-/// `src` is opened with `O_NOFOLLOW` and must be a regular file (`O_NONBLOCK` so a FIFO
-/// planted there cannot block the open), and `dst` is created with
-/// `O_CREAT | O_EXCL | O_NOFOLLOW`, which fails on any existing entry, dangling links
-/// included. A missing `src` is `NotFound`.
-fn copy_login(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// Writes the run's copy of the login file `src` ([`codex_login::run_login`]) to a new file
+/// `dst` (mode 0600). Neither may be a symlink: `src` is opened with `O_NOFOLLOW` and must be a
+/// regular file (`O_NONBLOCK` so a FIFO planted there cannot block the open), and `dst` is
+/// created with `O_CREAT | O_EXCL | O_NOFOLLOW`, which fails on any existing entry, dangling
+/// links included. A missing `src` is `NotFound`; a login the run cannot use writes nothing.
+fn copy_login(src: &Path, dst: &Path, needed_until: i64) -> Result<(), CodexHomeError> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut from = fs::OpenOptions::new()
@@ -218,17 +243,19 @@ fn copy_login(src: &Path, dst: &Path) -> std::io::Result<()> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(src)?;
     if !from.metadata()?.is_file() {
-        return Err(std::io::Error::other("login is not a regular file"));
+        return Err(std::io::Error::other("login is not a regular file").into());
     }
     let mut login = Vec::new();
     from.read_to_end(&mut login)?;
+    let login = codex_login::run_login(&login, needed_until).map_err(CodexHomeError::Login)?;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(dst)?
-        .write_all(&login)
+        .write_all(&login)?;
+    Ok(())
 }
 
 /// The effect id as one path component, or `Corrupt`.
@@ -975,7 +1002,34 @@ impl Engine {
         private_dir(&request)?;
         // Removed when this function returns, on every path after this point.
         let codex_home = match runtime {
-            RuntimeKind::Codex => Some(run_codex_home(&shared_config_dir, &request)?),
+            RuntimeKind::Codex => {
+                let needed_until = codex_login::needed_until(
+                    now().0.div_euclid(1_000_000),
+                    Duration::from_millis(*deadline_ms),
+                );
+                match run_codex_home(&shared_config_dir, &request, needed_until) {
+                    Ok(home) => Some(home),
+                    // The note names the expiry time only, never the token.
+                    Err(CodexHomeError::Login(RunLoginError::Expiring { exp })) => {
+                        let note = format!(
+                            "codex_login_expiring: access token exp {exp} is before the run \
+                             deadline plus Codex's refresh window; run eng login codex"
+                        );
+                        let outcome = RunOutcome::Failed {
+                            code: FailureCode::LoginExpired,
+                        };
+                        return Ok(Finish::Outcome(self.not_run(&row.spec, outcome, &note)?));
+                    }
+                    Err(CodexHomeError::Login(RunLoginError::Malformed(why))) => {
+                        let note = format!("codex_login_unreadable: {why}; run eng login codex");
+                        let outcome = RunOutcome::Failed {
+                            code: FailureCode::SpawnError,
+                        };
+                        return Ok(Finish::Outcome(self.not_run(&row.spec, outcome, &note)?));
+                    }
+                    Err(CodexHomeError::Io(e)) => return Err(e.into()),
+                }
+            }
             RuntimeKind::Claude => None,
         };
         let config_dir = codex_home
@@ -1499,12 +1553,58 @@ mod tests {
             fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
         }
 
+        /// Far enough ahead that [`login`] never counts as expiring.
+        const UNTIL: i64 = 1_800_000_000;
+        const RT: &str = "rt-canary-0123456789abcdefghij";
+
+        /// A ChatGPT `auth.json` with canary values whose access token expires at `exp`.
+        /// The JWT segments are unpadded base64url of `{"alg":"none"}` and `{"exp":<exp>}`.
+        fn login(exp: i64) -> Vec<u8> {
+            let b64 = |s: &str| {
+                const A: &[u8; 64] =
+                    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+                let mut out = String::new();
+                for chunk in s.as_bytes().chunks(3) {
+                    let n = chunk
+                        .iter()
+                        .enumerate()
+                        .fold(0u32, |acc, (i, &b)| acc | u32::from(b) << (16 - 8 * i));
+                    for i in 0..=chunk.len() {
+                        out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+                    }
+                }
+                out
+            };
+            let access = format!(
+                "{}.{}.c2ln",
+                b64(r#"{"alg":"none"}"#),
+                b64(&format!("{{\"exp\":{exp}}}"))
+            );
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "OPENAI_API_KEY": null,
+                "tokens": {"id_token": access, "access_token": access, "refresh_token": RT},
+                "last_refresh": "2026-12-01T00:00:00Z"
+            }))
+            .unwrap()
+        }
+
+        /// `login(exp)` as the run receives it: the refresh token blanked.
+        fn run_copy(exp: i64) -> serde_json::Value {
+            let mut v: serde_json::Value = serde_json::from_slice(&login(exp)).unwrap();
+            v["tokens"]["refresh_token"] = serde_json::json!("");
+            v
+        }
+
+        fn json(p: &Path) -> serde_json::Value {
+            serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
+        }
+
         /// The shared login directory `eng login codex` fills: the login plus files a run
         /// must not inherit.
         fn shared_home(root: &Path) -> PathBuf {
             let shared = root.join("state/runtimes/codex");
             fs::create_dir_all(shared.join("sessions")).unwrap();
-            fs::write(shared.join("auth.json"), b"{\"tokens\":{}}\n").unwrap();
+            fs::write(shared.join("auth.json"), login(UNTIL + 3600)).unwrap();
             fs::write(shared.join("config.toml"), b"model = \"x\"\n").unwrap();
             fs::write(shared.join("sessions/old.jsonl"), b"{}\n").unwrap();
             shared
@@ -1553,7 +1653,7 @@ mod tests {
             let request = t.0.join("home/requests/e1");
             fs::create_dir_all(&request).unwrap();
 
-            let home = run_codex_home(&shared, &request).unwrap();
+            let home = run_codex_home(&shared, &request, UNTIL).unwrap();
             let path = home.path().to_path_buf();
             assert_eq!(path, request.join("codex-home"));
             assert_eq!(mode(&path), 0o700);
@@ -1564,16 +1664,17 @@ mod tests {
             names.sort();
             assert_eq!(names, ["auth.json"]);
             assert_eq!(mode(&path.join("auth.json")), 0o600);
-            assert_eq!(
-                fs::read(path.join("auth.json")).unwrap(),
-                fs::read(shared.join("auth.json")).unwrap()
+            // The run's copy has no refresh token; the shared login keeps it.
+            assert_eq!(json(&path.join("auth.json")), run_copy(UNTIL + 3600));
+            assert!(
+                !String::from_utf8_lossy(&fs::read(path.join("auth.json")).unwrap()).contains(RT)
             );
 
             // The run may write its home; the shared login is a separate file.
             fs::write(path.join("auth.json"), b"changed").unwrap();
             assert_eq!(
                 fs::read(shared.join("auth.json")).unwrap(),
-                b"{\"tokens\":{}}\n"
+                login(UNTIL + 3600)
             );
 
             drop(home);
@@ -1592,7 +1693,7 @@ mod tests {
             let elsewhere = t.0.join("elsewhere");
             fs::create_dir_all(&elsewhere).unwrap();
             symlink(&elsewhere, request.join("codex-home")).unwrap();
-            let home = run_codex_home(&shared, &request).unwrap();
+            let home = run_codex_home(&shared, &request, UNTIL).unwrap();
             assert!(!elsewhere.join("auth.json").exists());
             assert!(fs::symlink_metadata(home.path()).unwrap().is_dir());
             drop(home);
@@ -1605,12 +1706,9 @@ mod tests {
             let stale = request.join("codex-home");
             fs::create_dir_all(stale.join("sessions")).unwrap();
             fs::write(stale.join("auth.json"), b"stale").unwrap();
-            let home = run_codex_home(&shared, &request).unwrap();
+            let home = run_codex_home(&shared, &request, UNTIL).unwrap();
             assert!(!home.path().join("sessions").exists());
-            assert_eq!(
-                fs::read(home.path().join("auth.json")).unwrap(),
-                b"{\"tokens\":{}}\n"
-            );
+            assert_eq!(json(&home.path().join("auth.json")), run_copy(UNTIL + 3600));
         }
 
         #[test]
@@ -1619,11 +1717,11 @@ mod tests {
             let shared = t.0.join("state/runtimes/codex");
             fs::create_dir_all(&shared).unwrap();
             let secret = t.0.join("elsewhere.json");
-            fs::write(&secret, b"not the login").unwrap();
+            fs::write(&secret, login(UNTIL + 3600)).unwrap();
             symlink(&secret, shared.join("auth.json")).unwrap();
             let request = t.0.join("home/requests/e4");
             fs::create_dir_all(&request).unwrap();
-            assert!(run_codex_home(&shared, &request).is_err());
+            assert!(run_codex_home(&shared, &request, UNTIL).is_err());
             assert!(
                 fs::symlink_metadata(request.join("codex-home")).is_err(),
                 "a failed copy must not leave the run home behind"
@@ -1637,7 +1735,7 @@ mod tests {
             fs::create_dir_all(shared.join("auth.json")).unwrap();
             let request = t.0.join("home/requests/e5");
             fs::create_dir_all(&request).unwrap();
-            assert!(run_codex_home(&shared, &request).is_err());
+            assert!(run_codex_home(&shared, &request, UNTIL).is_err());
             assert!(fs::symlink_metadata(request.join("codex-home")).is_err());
 
             // A FIFO with no writer: refused at once, neither blocking nor copied as empty.
@@ -1649,7 +1747,7 @@ mod tests {
             .unwrap();
             // SAFETY: `fifo` is a valid NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-            assert!(run_codex_home(&fifo_shared, &request).is_err());
+            assert!(run_codex_home(&fifo_shared, &request, UNTIL).is_err());
             assert!(fs::symlink_metadata(request.join("codex-home")).is_err());
         }
 
@@ -1661,7 +1759,7 @@ mod tests {
             fs::set_permissions(&login, fs::Permissions::from_mode(0o000)).unwrap();
             let request = t.0.join("home/requests/e6");
             fs::create_dir_all(&request).unwrap();
-            let r = run_codex_home(&shared, &request);
+            let r = run_codex_home(&shared, &request, UNTIL);
             fs::set_permissions(&login, fs::Permissions::from_mode(0o600)).unwrap();
             assert!(r.is_err());
             assert!(fs::symlink_metadata(request.join("codex-home")).is_err());
@@ -1671,17 +1769,17 @@ mod tests {
         fn login_copy_refuses_a_symlinked_destination() {
             let t = Tmp::new();
             let src = t.0.join("auth.json");
-            fs::write(&src, b"{\"tokens\":{}}\n").unwrap();
+            fs::write(&src, login(UNTIL + 3600)).unwrap();
             let target = t.0.join("target.json");
             fs::write(&target, b"untouched").unwrap();
             let dst = t.0.join("dst.json");
             symlink(&target, &dst).unwrap();
-            assert!(copy_login(&src, &dst).is_err());
+            assert!(copy_login(&src, &dst, UNTIL).is_err());
             assert_eq!(fs::read(&target).unwrap(), b"untouched");
             // A dangling symlink is refused too: it must not create its target.
             let dangling = t.0.join("dangling.json");
             symlink(t.0.join("missing.json"), &dangling).unwrap();
-            assert!(copy_login(&src, &dangling).is_err());
+            assert!(copy_login(&src, &dangling, UNTIL).is_err());
             assert!(!t.0.join("missing.json").exists());
         }
 
@@ -1692,8 +1790,45 @@ mod tests {
             fs::create_dir_all(&shared).unwrap();
             let request = t.0.join("home/requests/e3");
             fs::create_dir_all(&request).unwrap();
-            let home = run_codex_home(&shared, &request).unwrap();
+            let home = run_codex_home(&shared, &request, UNTIL).unwrap();
             assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+        }
+
+        /// Issue #23: a login the run would have to refresh is refused, with no run home left
+        /// behind and nothing of the token in the error.
+        #[test]
+        fn run_home_refuses_a_login_expiring_before_the_run_can_finish() {
+            let t = Tmp::new();
+            let shared = shared_home(&t.0);
+            fs::write(shared.join("auth.json"), login(UNTIL)).unwrap();
+            let request = t.0.join("home/requests/e7");
+            fs::create_dir_all(&request).unwrap();
+            let err = run_codex_home(&shared, &request, UNTIL).err().unwrap();
+            assert!(
+                matches!(
+                    err,
+                    CodexHomeError::Login(RunLoginError::Expiring { exp: UNTIL })
+                ),
+                "{err:?}"
+            );
+            assert!(!format!("{err:?}").contains(RT));
+            assert!(fs::symlink_metadata(request.join("codex-home")).is_err());
+        }
+
+        /// A login that is not the shape Codex writes is refused, never copied raw.
+        #[test]
+        fn run_home_refuses_a_malformed_login_and_is_removed() {
+            let t = Tmp::new();
+            let shared = shared_home(&t.0);
+            fs::write(shared.join("auth.json"), b"{\"tokens\":{}}\n").unwrap();
+            let request = t.0.join("home/requests/e8");
+            fs::create_dir_all(&request).unwrap();
+            let err = run_codex_home(&shared, &request, UNTIL).err().unwrap();
+            assert!(
+                matches!(err, CodexHomeError::Login(RunLoginError::Malformed(_))),
+                "{err:?}"
+            );
+            assert!(fs::symlink_metadata(request.join("codex-home")).is_err());
         }
     }
 }

@@ -370,7 +370,8 @@ pub fn classify(role: Option<Role>, outcome: &RunOutcome) -> TerminationReason {
             | ContainmentUnavailable
             | VersionMismatch
             | ConfigChanged
-            | LostOnRestart => TerminationReason::InfrastructureFailure,
+            | LostOnRestart
+            | LoginExpired => TerminationReason::InfrastructureFailure,
             PacketChanged | CandidateChanged | GitMetadataTouched | SecretInDiff | PolicyDenied => {
                 TerminationReason::PolicyViolation
             }

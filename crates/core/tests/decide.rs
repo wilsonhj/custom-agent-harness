@@ -1183,6 +1183,16 @@ fn classify_maps_outcomes_to_termination_reasons() {
         classify(agent, &f(GitMetadataTouched)),
         TerminationReason::PolicyViolation
     );
+    // Issue #23: a login that would expire mid-run is the operator's to renew, not a
+    // policy violation by the task.
+    assert_eq!(
+        classify(Some(Role::Reviewer), &f(LoginExpired)),
+        TerminationReason::InfrastructureFailure
+    );
+    assert_eq!(
+        serde_json::to_string(&LoginExpired).unwrap_or_default(),
+        "\"login_expired\""
+    );
 }
 
 // ---- Pipeline policy ----------------------------------------------------------------

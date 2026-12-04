@@ -22,6 +22,9 @@ pub enum FailureCode {
     SecretInDiff,
     PolicyDenied,
     LostOnRestart,
+    /// The runtime's login would expire before the run could finish, and the run cannot renew
+    /// it (issue #23); the operator logs in again (`eng login <runtime>`).
+    LoginExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
