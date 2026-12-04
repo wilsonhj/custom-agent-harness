@@ -12,6 +12,7 @@
 //! (`harness_exec::workspace::validate_task_id`) before a `CreateTask` is stored and before
 //! every path join.
 
+mod codex_login;
 mod config;
 mod control;
 mod doctor;

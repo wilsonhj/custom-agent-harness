@@ -1306,6 +1306,193 @@ fn secret_scan_does_not_flag_ordinary_text_containing_eyj() {
     assert_eq!(scan_for_secrets(&diff), vec![]);
 }
 
+/// A diff that adds `lines` as a new file `file`.
+fn added_file(file: &str, lines: &[String]) -> String {
+    let mut diff = format!(
+        "diff --git a/{file} b/{file}\n--- /dev/null\n+++ b/{file}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    );
+    for l in lines {
+        diff.push('+');
+        diff.push_str(l);
+        diff.push('\n');
+    }
+    diff
+}
+
+fn rules_by_line(diff: &str) -> Vec<(u32, &'static str)> {
+    scan_for_secrets(diff)
+        .into_iter()
+        .map(|h| (h.line, h.rule))
+        .collect()
+}
+
+/// Issue #23: env-style (`.env`, shell), TOML, YAML and code assignments of a credential, and
+/// JSON keys beyond the five Claude/Codex token keys. Keys are the env names Codex reads
+/// (openai/codex b016cd1847 `codex-rs/cli/src/doctor.rs`: `OPENAI_API_KEY`, `CODEX_API_KEY`)
+/// and common config spellings. Values are sanitized: letters and digits, no real token.
+#[test]
+fn secret_scan_flags_env_toml_yaml_and_code_assignments() {
+    let v = concat!("Ab3dEf", "GhIjKl", "MnOp9QrStUv");
+    let lines = [
+        format!("{}={v}", concat!("OPENAI", "_API_KEY")),
+        format!("export {}=\"{v}\"", concat!("ANTHROPIC", "_API_KEY")),
+        format!("{} = '{v}'", concat!("CODEX", "_API_KEY")),
+        format!("{} = \"{v}\"", concat!("experimental_bearer", "_token")),
+        format!("  {}: {v}", concat!("client", "_secret")),
+        format!("{} := \"{v}\"", concat!("api", "Token")),
+        format!("db.{}={v} # local", concat!("pass", "word")),
+        format!("{{\"{}\": \"{v}\"}}", concat!("api", "Key")),
+        format!("{}={v}", concat!("aws_secret", "_access_key")),
+        format!("{}={v}", concat!("JWT_SIGNING", "_KEY")),
+        // The scan skips separators inside an unquoted value it has read, but not the last
+        // one, whose value may be quoted: `abc=api_token=` is not a value, `"…"` is.
+        format!("{}=abc={}=\"{v}\"", "token", concat!("api", "_token")),
+    ];
+    assert_eq!(
+        rules_by_line(&added_file(".env", &lines)),
+        [
+            (1, "assigned-secret"),
+            (2, "assigned-secret"),
+            (3, "assigned-secret"),
+            (4, "assigned-secret"),
+            (5, "assigned-secret"),
+            (6, "assigned-secret"),
+            (7, "assigned-secret"),
+            (8, "json-token"),
+            (9, "assigned-secret"),
+            (10, "assigned-secret"),
+            (11, "assigned-secret"),
+        ]
+    );
+}
+
+#[test]
+fn secret_scan_ignores_assignments_that_are_not_credentials() {
+    let lines = [
+        // Not a credential key.
+        "max_tokens = 4096000000000000000000000".to_owned(),
+        "TOKEN_REFRESH_INTERVAL=86400000000000000000000".to_owned(),
+        format!("{} = \"Ab3dEfGhIjKlMnOp9QrStUv\"", "primary_key_column"),
+        "cache_key = \"user_profile_v2_by_id_and_locale\"".to_owned(),
+        // A call, a field access, a comparison, a reference to another variable.
+        "let token = read_token_from_keychain_v2(&path);".to_owned(),
+        "token = config.secret_token_value_2;".to_owned(),
+        "if token == expected_token_value_1234567 {".to_owned(),
+        "if (token==expected_token_value_1234567)".to_owned(),
+        "OPENAI_API_KEY=${OPENAI_API_KEY_FROM_THE_ENVIRONMENT_2}".to_owned(),
+        "access_token: AccessTokenWrapperV2::new(x),".to_owned(),
+        "    password: String,".to_owned(),
+        // A placeholder with no digit, a short value, prose with spaces.
+        "OPENAI_API_KEY=your-api-key-goes-here-please".to_owned(),
+        "api_key = \"short1\"".to_owned(),
+        "\"secret_note\": \"this value has spaces in it 1234567890\"".to_owned(),
+        "secret = \"SampleValue1234567890abc is the example in the docs\"".to_owned(),
+        // Rust paths and match arms are not assignments.
+        "Token::AccessTokenValue1234567890 => x,".to_owned(),
+    ];
+    assert_eq!(rules_by_line(&added_file("src/x.rs", &lines)), []);
+}
+
+/// Prefixed keys. OpenAI's prefixes are the ones Codex's own credential broker recognises
+/// (openai/codex b016cd1847 `codex-rs/network-proxy/src/credential_broker/providers/openai.rs`:
+/// `sk-proj-`, `sk-svcacct-`, `sk-admin-`, `sk-`), and GitHub's likewise (`providers/github.rs`:
+/// `github_pat_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`). Anthropic keys and Claude Code's
+/// OAuth tokens share `sk-ant-` (already a rule). Each line gets exactly one rule: a key with a
+/// specific `sk-` prefix is not also reported as a bare `sk-` key.
+#[test]
+fn secret_scan_flags_openai_and_github_key_prefixes_once_each() {
+    let body = "0123456789abcdefghijABCDEFGHIJ";
+    let lines = [
+        format!("{}{body}", concat!("sk-", "svcacct-")),
+        format!("{}{body}", concat!("sk-", "admin-")),
+        format!("key {}{body}", concat!("s", "k-")),
+        format!("{}{body}", concat!("gh", "s_")),
+        format!("{}{body}", concat!("gh", "u_")),
+        format!("{}{body}", concat!("gh", "r_")),
+        format!("{}{body}", concat!("sk-", "ant-", "oat01-")),
+        format!("{}{body}", concat!("sk-", "proj-")),
+        format!("{}{body}", concat!("sk-", "or-")),
+    ];
+    assert_eq!(
+        rules_by_line(&added_file("keys.txt", &lines)),
+        [
+            (1, "openai-key"),
+            (2, "openai-key"),
+            (3, "openai-key"),
+            (4, "github-token"),
+            (5, "github-token"),
+            (6, "github-token"),
+            (7, "anthropic-key"),
+            (8, "openai-project-key"),
+            (9, "openrouter-key"),
+        ]
+    );
+}
+
+/// The diff is agent-controlled, so the scan must stay linear in its size. Each input but the
+/// last is one long added line that repeats something a rule stops at, so a scan that re-reads
+/// the rest of the line from every stop is quadratic: hours for these sizes instead of well
+/// under a second. The last is many short lines that each hold a key, so a duplicate check
+/// over every earlier hit is quadratic too. The scan runs on a separate thread so a quadratic
+/// scan fails the test instead of hanging it.
+#[test]
+fn secret_scan_is_linear_on_pathological_lines() {
+    const SIZE: usize = 2 * 1024 * 1024;
+    let units = [
+        "token=",
+        "apiKey:",
+        "a=",
+        ":",
+        "token:\"",
+        "\"token\":",
+        concat!("s", "k-"),
+        concat!("sk-", "ant-"),
+        concat!("gh", "p_"),
+        "eyJ",
+        "AKIA",
+        concat!("access", "_token\":\""),
+        "-----BEGIN ",
+    ];
+    const KEY: &str = concat!("gh", "p_", "0123456789abcdefghij");
+    let many_lines = "many lines of keys";
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut inputs: Vec<(&str, String)> = units
+            .iter()
+            .map(|&u| (u, added_file("big.txt", &[u.repeat(SIZE / u.len())])))
+            .collect();
+        let lines = vec![KEY.to_owned(); 2 * SIZE / KEY.len()];
+        inputs.push((many_lines, added_file("keys.txt", &lines)));
+        for (name, diff) in inputs {
+            let started = std::time::Instant::now();
+            let hits = scan_for_secrets(&diff);
+            let _ = tx.send((name, started.elapsed(), hits.len()));
+        }
+    });
+    for name in units.iter().copied().chain([many_lines]) {
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok((done, took, hits)) => {
+                assert_eq!(done, name, "{took:?}");
+                if name == many_lines {
+                    assert_eq!(hits, 2 * SIZE / KEY.len(), "one hit per line");
+                }
+            }
+            Err(_) => panic!("scanning {name:?} took over 30 s: not linear"),
+        }
+    }
+}
+
+#[test]
+fn secret_scan_does_not_flag_words_ending_in_sk_dash() {
+    let lines = [
+        "risk-assessment-for-the-new-module-2026".to_owned(),
+        "see the task-0123456789abcdefghijklmnop".to_owned(),
+        "sk-learn".to_owned(),
+    ];
+    assert_eq!(rules_by_line(&added_file("notes.md", &lines)), []);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Pilot regressions (tests/local-workflow-regressions.test.mjs), one per case, same names.
 // ---------------------------------------------------------------------------------------------

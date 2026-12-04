@@ -16,13 +16,43 @@ pub struct SecretHit {
 /// Minimum length of the token body after a known key prefix, and of a JSON token value.
 const MIN_TOKEN_CHARS: usize = 20;
 
+/// Key prefixes. OpenAI's and GitHub's are the ones Codex's own credential broker recognises
+/// (openai/codex b016cd1847 `codex-rs/network-proxy/src/credential_broker/providers/`
+/// `openai.rs` and `github.rs`); Anthropic API keys and Claude Code's OAuth tokens share
+/// `sk-ant-`. Every `sk-…` prefix here is also listed in [`SK_SPECIFIC`].
 const PREFIX_RULES: &[(&str, &str)] = &[
     ("sk-ant-", "anthropic-key"),
     ("sk-proj-", "openai-project-key"),
     ("sk-or-", "openrouter-key"),
+    ("sk-svcacct-", "openai-key"),
+    ("sk-admin-", "openai-key"),
     ("ghp_", "github-token"),
     ("gho_", "github-token"),
+    ("ghu_", "github-token"),
+    ("ghs_", "github-token"),
+    ("ghr_", "github-token"),
     ("github_pat_", "github-token"),
+];
+
+/// `sk-…` prefixes with a rule of their own: a bare `sk-` key (OpenAI's legacy and user keys)
+/// is reported only where none of these starts, so one key is one hit.
+const SK_SPECIFIC: &[&str] = &["sk-ant-", "sk-proj-", "sk-or-", "sk-svcacct-", "sk-admin-"];
+
+/// Endings of a key name (lowercased, `_`, `-` and `.` removed) whose assigned value is a
+/// credential: `OPENAI_API_KEY`, `apiKey`, `experimental_bearer_token`, `client_secret`,
+/// `aws_secret_access_key`, `JWT_SIGNING_KEY`, `db.password`. A bare `key` is not one
+/// (`cache_key`, `primary_key`).
+const SECRET_KEY_ENDINGS: &[&str] = &[
+    "apikey",
+    "token",
+    "secret",
+    "secretkey",
+    "accesskey",
+    "privatekey",
+    "authkey",
+    "signingkey",
+    "password",
+    "passwd",
 ];
 
 /// JSON keys whose string value is a credential. camelCase as Claude Code stores them;
@@ -92,11 +122,20 @@ pub fn scan_for_secrets(diff: &str) -> Vec<SecretHit> {
     hits
 }
 
+/// Every check below is linear in the length of `text`: the diff is agent-controlled, so a
+/// check that re-reads the rest of the line from every match would let one long line stall
+/// the scan. A threshold check stops at its first match whose run is long enough, so it reads
+/// fewer than the threshold for each match that fails. A check that can fail after a long run
+/// (an assignment, a JWT) skips the matches inside a run it has already read, which would end
+/// the same way.
 fn record(hits: &mut Vec<SecretHit>, file: &str, line: u32, text: &str) {
     let mut push = |rule: &'static str| {
+        // This line's hits are the last ones pushed.
         if !hits
             .iter()
-            .any(|h| h.rule == rule && h.line == line && h.file == file)
+            .rev()
+            .take_while(|h| h.line == line && h.file == file)
+            .any(|h| h.rule == rule)
         {
             hits.push(SecretHit {
                 file: file.to_owned(),
@@ -128,6 +167,13 @@ fn record(hits: &mut Vec<SecretHit>, file: &str, line: u32, text: &str) {
     {
         push("private-key");
     }
+    if text.match_indices("sk-").any(|(at, _)| {
+        at_word_start(bytes, at)
+            && !SK_SPECIFIC.iter().any(|p| text[at..].starts_with(p))
+            && token_run(&bytes[at + 3..], is_token_char) >= MIN_TOKEN_CHARS
+    }) {
+        push("openai-key");
+    }
     if JSON_TOKEN_KEYS.iter().any(|key| {
         text.match_indices(key).any(|(at, _)| {
             at_word_start(bytes, at) && json_value_len(&bytes[at + key.len()..]) >= MIN_TOKEN_CHARS
@@ -135,25 +181,172 @@ fn record(hits: &mut Vec<SecretHit>, file: &str, line: u32, text: &str) {
     }) {
         push("json-token");
     }
-    if text
-        .match_indices("eyJ")
-        .any(|(at, _)| jwt_starts_at(bytes, at))
-    {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'=' | b':') {
+            i += 1;
+            continue;
+        }
+        let (found, resume) = assignment_at(bytes, i);
+        match found {
+            Some(Assignment::QuotedKeyColon) => push("json-token"),
+            Some(Assignment::Other) => push("assigned-secret"),
+            None => {}
+        }
+        i = resume;
+    }
+    let mut read_to = 0;
+    if text.match_indices("eyJ").any(|(at, _)| {
+        if at < read_to {
+            return false;
+        }
+        let (jwt, header_end) = jwt_at(bytes, at);
+        read_to = header_end;
+        jwt
+    }) {
         push("jwt");
     }
 }
 
-/// True if a JWT starts at `at`: `<header>.<payload>`, where the header and the payload each
+/// Whether a JWT starts at `at`: `<header>.<payload>`, where the header and the payload each
 /// start with `eyJ` and have at least [`MIN_JWT_SEGMENT_CHARS`] base64url characters. The
 /// signature is not required, so a token with its signature cut off still counts. Not
 /// anchored to a word start, so a character glued in front of the token does not hide it.
-fn jwt_starts_at(bytes: &[u8], at: usize) -> bool {
+/// Also returns where the header run ends: an `eyJ` inside that run has the same end, `.` and
+/// payload and a shorter header, so it is a JWT only if this one is.
+fn jwt_at(bytes: &[u8], at: usize) -> (bool, usize) {
     let header = token_run(&bytes[at..], is_token_char);
-    if header < MIN_JWT_SEGMENT_CHARS || bytes.get(at + header) != Some(&b'.') {
-        return false;
+    let end = at + header;
+    if header < MIN_JWT_SEGMENT_CHARS || bytes.get(end) != Some(&b'.') {
+        return (false, end);
     }
-    let rest = &bytes[at + header + 1..];
-    rest.starts_with(b"eyJ") && token_run(rest, is_token_char) >= MIN_JWT_SEGMENT_CHARS
+    let rest = &bytes[end + 1..];
+    let jwt = rest.starts_with(b"eyJ") && token_run(rest, is_token_char) >= MIN_JWT_SEGMENT_CHARS;
+    (jwt, end)
+}
+
+enum Assignment {
+    /// `"key": "value"`: JSON, reported as `json-token`.
+    QuotedKeyColon,
+    /// `KEY=value`, `key = "value"`, `key: value`, `key := "value"`.
+    Other,
+}
+
+/// Whether the separator at `sep` (`=` or `:`) assigns a credential-shaped value to a key
+/// ending in one of [`SECRET_KEY_ENDINGS`]. Comparisons (`==`, `!=`, `<=`, `>=`) and `=>`
+/// are not assignments. The value is a quoted string that is entirely
+/// [`credential_shaped`], or an unquoted one ending the line or followed by whitespace or
+/// `,;#)]}`, so `token = read_token_v2(…)` and `token = cfg.value` are not values.
+///
+/// Also returns where to look for the next separator. After an unquoted value it skips the
+/// separators inside the value but its last character: such a separator's value is the rest
+/// of this one, with the same end and no more characters, so it can match only if this one
+/// did. The last character is kept because its value starts after this one and may be quoted.
+/// Quoted values need no skip: they start after a quote and contain none, so no two overlap.
+fn assignment_at(bytes: &[u8], sep: usize) -> (Option<Assignment>, usize) {
+    let resume = sep + 1;
+    match assignment_value(bytes, sep) {
+        Some((found, Some(bare_end))) => (found, bare_end.saturating_sub(1).max(resume)),
+        Some((found, None)) => (found, resume),
+        None => (None, resume),
+    }
+}
+
+/// [`assignment_at`] without the resume point: `None` if no value was read, else whether it
+/// matched and, for an unquoted value, where it ends.
+fn assignment_value(bytes: &[u8], sep: usize) -> Option<(Option<Assignment>, Option<usize>)> {
+    let next = bytes.get(sep + 1).copied();
+    let prev = sep.checked_sub(1).map(|p| bytes[p]);
+    let mut key_end = sep;
+    // A `:` separator needs no check: the name before the second `:` of `::` or `:=` is
+    // empty, and an unquoted value never contains `:`.
+    if bytes[sep] == b'=' {
+        if matches!(next, Some(b'=' | b'>')) || matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) {
+            return None;
+        }
+        if prev == Some(b':') {
+            key_end -= 1; // Go's `:=`
+        }
+    }
+    // The key: optional whitespace, an optional closing quote, then a name.
+    let mut k = key_end;
+    while k > 0 && matches!(bytes[k - 1], b' ' | b'\t') {
+        k -= 1;
+    }
+    let quote = match k.checked_sub(1).map(|p| bytes[p]) {
+        Some(q @ (b'"' | b'\'')) => {
+            k -= 1;
+            Some(q)
+        }
+        _ => None,
+    };
+    let name_end = k;
+    while k > 0 && is_key_char(bytes[k - 1]) {
+        k -= 1;
+    }
+    if k == name_end {
+        return None;
+    }
+    match quote {
+        Some(q) => {
+            if k == 0 || bytes[k - 1] != q {
+                return None;
+            }
+        }
+        None => {
+            if k > 0 && matches!(bytes[k - 1], b'"' | b'\'') {
+                return None;
+            }
+        }
+    }
+    let name: String = bytes[k..name_end]
+        .iter()
+        .filter(|c| !matches!(c, b'_' | b'-' | b'.'))
+        .map(|c| char::from(c.to_ascii_lowercase()))
+        .collect();
+    if !SECRET_KEY_ENDINGS.iter().any(|e| name.ends_with(e)) {
+        return None;
+    }
+    // The value.
+    let mut v = sep + 1;
+    while bytes.get(v).is_some_and(|c| *c == b' ' || *c == b'\t') {
+        v += 1;
+    }
+    let (shaped, bare_end) = match bytes.get(v) {
+        Some(&q @ (b'"' | b'\'')) => {
+            let body = &bytes[v + 1..];
+            let len = token_run(body, |c| is_token_char(c) || b"./+=~:".contains(&c));
+            (
+                body.get(len) == Some(&q) && credential_shaped(&body[..len]),
+                None,
+            )
+        }
+        _ => {
+            let body = &bytes[v..];
+            let len = token_run(body, |c| is_token_char(c) || b"/+=~".contains(&c));
+            let ends = body
+                .get(len)
+                .is_none_or(|c| c.is_ascii_whitespace() || b",;#)]}".contains(c));
+            (ends && credential_shaped(&body[..len]), Some(v + len))
+        }
+    };
+    let found = shaped.then(|| match (quote, bytes[sep]) {
+        (Some(_), b':') => Assignment::QuotedKeyColon,
+        _ => Assignment::Other,
+    });
+    Some((found, bare_end))
+}
+
+/// At least [`MIN_TOKEN_CHARS`] characters with a letter and a digit, so a placeholder such as
+/// `your-api-key-goes-here` is not a credential.
+fn credential_shaped(v: &[u8]) -> bool {
+    v.len() >= MIN_TOKEN_CHARS
+        && v.iter().any(u8::is_ascii_digit)
+        && v.iter().any(u8::is_ascii_alphabetic)
+}
+
+fn is_key_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')
 }
 
 fn is_token_char(c: u8) -> bool {
