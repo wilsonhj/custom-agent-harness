@@ -122,11 +122,20 @@ pub fn scan_for_secrets(diff: &str) -> Vec<SecretHit> {
     hits
 }
 
+/// Every check below is linear in the length of `text`: the diff is agent-controlled, so a
+/// check that re-reads the rest of the line from every match would let one long line stall
+/// the scan. A threshold check stops at its first match whose run is long enough, so it reads
+/// fewer than the threshold for each match that fails. A check that can fail after a long run
+/// (an assignment, a JWT) skips the matches inside a run it has already read, which would end
+/// the same way.
 fn record(hits: &mut Vec<SecretHit>, file: &str, line: u32, text: &str) {
     let mut push = |rule: &'static str| {
+        // This line's hits are the last ones pushed.
         if !hits
             .iter()
-            .any(|h| h.rule == rule && h.line == line && h.file == file)
+            .rev()
+            .take_while(|h| h.line == line && h.file == file)
+            .any(|h| h.rule == rule)
         {
             hits.push(SecretHit {
                 file: file.to_owned(),
@@ -172,34 +181,48 @@ fn record(hits: &mut Vec<SecretHit>, file: &str, line: u32, text: &str) {
     }) {
         push("json-token");
     }
-    for (i, &c) in bytes.iter().enumerate() {
-        if c == b'=' || c == b':' {
-            match assignment_at(bytes, i) {
-                Some(Assignment::QuotedKeyColon) => push("json-token"),
-                Some(Assignment::Other) => push("assigned-secret"),
-                None => {}
-            }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'=' | b':') {
+            i += 1;
+            continue;
         }
+        let (found, resume) = assignment_at(bytes, i);
+        match found {
+            Some(Assignment::QuotedKeyColon) => push("json-token"),
+            Some(Assignment::Other) => push("assigned-secret"),
+            None => {}
+        }
+        i = resume;
     }
-    if text
-        .match_indices("eyJ")
-        .any(|(at, _)| jwt_starts_at(bytes, at))
-    {
+    let mut read_to = 0;
+    if text.match_indices("eyJ").any(|(at, _)| {
+        if at < read_to {
+            return false;
+        }
+        let (jwt, header_end) = jwt_at(bytes, at);
+        read_to = header_end;
+        jwt
+    }) {
         push("jwt");
     }
 }
 
-/// True if a JWT starts at `at`: `<header>.<payload>`, where the header and the payload each
+/// Whether a JWT starts at `at`: `<header>.<payload>`, where the header and the payload each
 /// start with `eyJ` and have at least [`MIN_JWT_SEGMENT_CHARS`] base64url characters. The
 /// signature is not required, so a token with its signature cut off still counts. Not
 /// anchored to a word start, so a character glued in front of the token does not hide it.
-fn jwt_starts_at(bytes: &[u8], at: usize) -> bool {
+/// Also returns where the header run ends: an `eyJ` inside that run has the same end, `.` and
+/// payload and a shorter header, so it is a JWT only if this one is.
+fn jwt_at(bytes: &[u8], at: usize) -> (bool, usize) {
     let header = token_run(&bytes[at..], is_token_char);
-    if header < MIN_JWT_SEGMENT_CHARS || bytes.get(at + header) != Some(&b'.') {
-        return false;
+    let end = at + header;
+    if header < MIN_JWT_SEGMENT_CHARS || bytes.get(end) != Some(&b'.') {
+        return (false, end);
     }
-    let rest = &bytes[at + header + 1..];
-    rest.starts_with(b"eyJ") && token_run(rest, is_token_char) >= MIN_JWT_SEGMENT_CHARS
+    let rest = &bytes[end + 1..];
+    let jwt = rest.starts_with(b"eyJ") && token_run(rest, is_token_char) >= MIN_JWT_SEGMENT_CHARS;
+    (jwt, end)
 }
 
 enum Assignment {
@@ -214,7 +237,24 @@ enum Assignment {
 /// are not assignments. The value is a quoted string that is entirely
 /// [`credential_shaped`], or an unquoted one ending the line or followed by whitespace or
 /// `,;#)]}`, so `token = read_token_v2(…)` and `token = cfg.value` are not values.
-fn assignment_at(bytes: &[u8], sep: usize) -> Option<Assignment> {
+///
+/// Also returns where to look for the next separator. After an unquoted value it skips the
+/// separators inside the value but its last character: such a separator's value is the rest
+/// of this one, with the same end and no more characters, so it can match only if this one
+/// did. The last character is kept because its value starts after this one and may be quoted.
+/// Quoted values need no skip: they start after a quote and contain none, so no two overlap.
+fn assignment_at(bytes: &[u8], sep: usize) -> (Option<Assignment>, usize) {
+    let resume = sep + 1;
+    match assignment_value(bytes, sep) {
+        Some((found, Some(bare_end))) => (found, bare_end.saturating_sub(1).max(resume)),
+        Some((found, None)) => (found, resume),
+        None => (None, resume),
+    }
+}
+
+/// [`assignment_at`] without the resume point: `None` if no value was read, else whether it
+/// matched and, for an unquoted value, where it ends.
+fn assignment_value(bytes: &[u8], sep: usize) -> Option<(Option<Assignment>, Option<usize>)> {
     let next = bytes.get(sep + 1).copied();
     let prev = sep.checked_sub(1).map(|p| bytes[p]);
     let mut key_end = sep;
@@ -272,11 +312,14 @@ fn assignment_at(bytes: &[u8], sep: usize) -> Option<Assignment> {
     while bytes.get(v).is_some_and(|c| *c == b' ' || *c == b'\t') {
         v += 1;
     }
-    let shaped = match bytes.get(v) {
+    let (shaped, bare_end) = match bytes.get(v) {
         Some(&q @ (b'"' | b'\'')) => {
             let body = &bytes[v + 1..];
             let len = token_run(body, |c| is_token_char(c) || b"./+=~:".contains(&c));
-            body.get(len) == Some(&q) && credential_shaped(&body[..len])
+            (
+                body.get(len) == Some(&q) && credential_shaped(&body[..len]),
+                None,
+            )
         }
         _ => {
             let body = &bytes[v..];
@@ -284,16 +327,14 @@ fn assignment_at(bytes: &[u8], sep: usize) -> Option<Assignment> {
             let ends = body
                 .get(len)
                 .is_none_or(|c| c.is_ascii_whitespace() || b",;#)]}".contains(c));
-            ends && credential_shaped(&body[..len])
+            (ends && credential_shaped(&body[..len]), Some(v + len))
         }
     };
-    if !shaped {
-        return None;
-    }
-    Some(match (quote, bytes[sep]) {
+    let found = shaped.then(|| match (quote, bytes[sep]) {
         (Some(_), b':') => Assignment::QuotedKeyColon,
         _ => Assignment::Other,
-    })
+    });
+    Some((found, bare_end))
 }
 
 /// At least [`MIN_TOKEN_CHARS`] characters with a letter and a digit, so a placeholder such as

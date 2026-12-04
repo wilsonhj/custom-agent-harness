@@ -1345,6 +1345,9 @@ fn secret_scan_flags_env_toml_yaml_and_code_assignments() {
         format!("{{\"{}\": \"{v}\"}}", concat!("api", "Key")),
         format!("{}={v}", concat!("aws_secret", "_access_key")),
         format!("{}={v}", concat!("JWT_SIGNING", "_KEY")),
+        // The scan skips separators inside an unquoted value it has read, but not the last
+        // one, whose value may be quoted: `abc=api_token=` is not a value, `"…"` is.
+        format!("{}=abc={}=\"{v}\"", "token", concat!("api", "_token")),
     ];
     assert_eq!(
         rules_by_line(&added_file(".env", &lines)),
@@ -1359,6 +1362,7 @@ fn secret_scan_flags_env_toml_yaml_and_code_assignments() {
             (8, "json-token"),
             (9, "assigned-secret"),
             (10, "assigned-secret"),
+            (11, "assigned-secret"),
         ]
     );
 }
@@ -1424,6 +1428,59 @@ fn secret_scan_flags_openai_and_github_key_prefixes_once_each() {
             (9, "openrouter-key"),
         ]
     );
+}
+
+/// The diff is agent-controlled, so the scan must stay linear in its size. Each input but the
+/// last is one long added line that repeats something a rule stops at, so a scan that re-reads
+/// the rest of the line from every stop is quadratic: hours for these sizes instead of well
+/// under a second. The last is many short lines that each hold a key, so a duplicate check
+/// over every earlier hit is quadratic too. The scan runs on a separate thread so a quadratic
+/// scan fails the test instead of hanging it.
+#[test]
+fn secret_scan_is_linear_on_pathological_lines() {
+    const SIZE: usize = 2 * 1024 * 1024;
+    let units = [
+        "token=",
+        "apiKey:",
+        "a=",
+        ":",
+        "token:\"",
+        "\"token\":",
+        concat!("s", "k-"),
+        concat!("sk-", "ant-"),
+        concat!("gh", "p_"),
+        "eyJ",
+        "AKIA",
+        concat!("access", "_token\":\""),
+        "-----BEGIN ",
+    ];
+    const KEY: &str = concat!("gh", "p_", "0123456789abcdefghij");
+    let many_lines = "many lines of keys";
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut inputs: Vec<(&str, String)> = units
+            .iter()
+            .map(|&u| (u, added_file("big.txt", &[u.repeat(SIZE / u.len())])))
+            .collect();
+        let lines = vec![KEY.to_owned(); 2 * SIZE / KEY.len()];
+        inputs.push((many_lines, added_file("keys.txt", &lines)));
+        for (name, diff) in inputs {
+            let started = std::time::Instant::now();
+            let hits = scan_for_secrets(&diff);
+            let _ = tx.send((name, started.elapsed(), hits.len()));
+        }
+    });
+    for name in units.iter().copied().chain([many_lines]) {
+        match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok((done, took, hits)) => {
+                assert_eq!(done, name, "{took:?}");
+                if name == many_lines {
+                    assert_eq!(hits, 2 * SIZE / KEY.len(), "one hit per line");
+                }
+            }
+            Err(_) => panic!("scanning {name:?} took over 30 s: not linear"),
+        }
+    }
 }
 
 #[test]
