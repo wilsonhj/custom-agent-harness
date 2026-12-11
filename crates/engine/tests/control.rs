@@ -171,6 +171,35 @@ async fn cancellation_waits_for_an_owner_that_releases_its_lock_after_its_endpoi
     assert!(!dir.exists());
 }
 
+/// An owner that keeps its lock while its endpoint accepts a connection and never replies:
+/// the request alone uses the whole client timeout, so waiting for the lock afterwards must
+/// not add to it. Errors within the 5 s client timeout plus a margin, not 5 s + the 2 s wait.
+#[tokio::test]
+async fn a_hung_owner_still_fails_within_the_client_timeout() {
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let engine = Engine::open(cfg.clone()).await.unwrap();
+    let dir = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("eng-control-{}", harness_engine::new_id()));
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("socket");
+    // Connections queue in the backlog and are never accepted or answered.
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::write(f.state.join("run-control"), socket.to_str().unwrap()).unwrap();
+    let started = std::time::Instant::now();
+    let result = status(&cfg).await;
+    let elapsed = started.elapsed();
+    drop(listener);
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(matches!(result, Err(EngineError::Control(_))), "{result:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(6_000),
+        "status took {elapsed:?}; the lock wait must not extend the client timeout"
+    );
+}
+
 #[tokio::test]
 #[ignore = "R-11: strong descendant containment backend unavailable; active process control requires a real backend"]
 async fn malformed_and_partial_clients_do_not_block_running_task_control() {
