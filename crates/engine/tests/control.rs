@@ -109,6 +109,68 @@ async fn stale_control_endpoint_is_removed_after_reacquiring_writer_lock() {
     assert!(!dir.exists());
 }
 
+/// Leaves a control endpoint pointer to a socket nobody listens on, the way a run's endpoint
+/// looks once its listener has gone. Returns the endpoint's private directory.
+fn refusing_endpoint(f: &Fixture) -> std::path::PathBuf {
+    let dir = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("eng-control-{}", harness_engine::new_id()));
+    std::fs::create_dir(&dir).unwrap();
+    let socket = dir.join("socket");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    std::fs::write(f.state.join("run-control"), socket.to_str().unwrap()).unwrap();
+    dir
+}
+
+/// `run_with_control` drops its endpoint before the engine (and its store's writer lock) is
+/// dropped, so for a moment the endpoint refuses connections while the lock is still held.
+/// Here the owner releases its lock 300 ms after its endpoint went dead. A client in that
+/// window must wait for the departing owner, not fail on its first retry.
+const OWNER_LINGERS: std::time::Duration = std::time::Duration::from_millis(300);
+
+#[tokio::test]
+async fn status_waits_for_an_owner_that_releases_its_lock_after_its_endpoint() {
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let engine = Engine::open(cfg.clone()).await.unwrap();
+    let dir = refusing_endpoint(&f);
+    let owner = std::thread::spawn(move || {
+        std::thread::sleep(OWNER_LINGERS);
+        drop(engine);
+    });
+    let snapshot = status(&cfg).await.unwrap();
+    owner.join().unwrap();
+    assert!(snapshot.tasks.is_empty());
+    assert!(!f.state.join("run-control").exists());
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn cancellation_waits_for_an_owner_that_releases_its_lock_after_its_endpoint() {
+    let f = fixture();
+    let cfg = config(&f, "clean", "clean");
+    let engine = Engine::open(cfg.clone()).await.unwrap();
+    let dir = refusing_endpoint(&f);
+    let owner = std::thread::spawn(move || {
+        std::thread::sleep(OWNER_LINGERS);
+        drop(engine);
+    });
+    let command = envelope(
+        &TaskId::new("missing"),
+        human(),
+        Command::Cancel {
+            key: IdempotencyKey::new("cancel-after-owner"),
+        },
+    );
+    // Reaching the store at all is the point; the unknown task is then rejected normally.
+    let reply = cancel_task(&cfg, command).await.unwrap();
+    owner.join().unwrap();
+    assert!(!reply.accepted);
+    assert!(reply.task.is_none());
+    assert!(!f.state.join("run-control").exists());
+    assert!(!dir.exists());
+}
+
 #[tokio::test]
 #[ignore = "R-11: strong descendant containment backend unavailable; active process control requires a real backend"]
 async fn malformed_and_partial_clients_do_not_block_running_task_control() {
