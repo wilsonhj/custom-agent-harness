@@ -13,6 +13,9 @@ on macOS (`harness-exec`), so these run in the `rust` CI job (`.github/workflows
   `cargo test -p harness-engine --test control cancellation_waits_for_an_owner_that_releases_its_lock_after_its_endpoint` —
   covers: `eng cancel` at the end of a run
 - [ ] Both tests fail on the code before T2 (CI on the T1 commit) — covers: the tests reproduce the race
+- [ ] A hung owner (endpoint accepts, never replies; lock held) still fails within the client
+  timeout — `cargo test -p harness-engine --test control a_hung_owner_still_fails_within_the_client_timeout` —
+  covers: the wait never extends the 5 s client timeout
 
 ## Invariants
 

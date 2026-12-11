@@ -8,7 +8,10 @@
   `open_after_owner_left`, which retries `Engine::open` while it returns
   `StoreError::Locked`, for up to `OWNER_RELEASE_TIMEOUT` (2 s), sleeping
   `OWNER_RELEASE_POLL` (25 ms) between attempts. Before, they retried exactly once with no
-  wait.
+  wait. The wait also ends at the caller's overall `CLIENT_TIMEOUT` (5 s), counted from just
+  before the request, so a request that already used the whole timeout (an endpoint that
+  accepts but never replies) still gets its one open attempt and no more: the total stays
+  within `CLIENT_TIMEOUT`, as before (Codex review on #34).
 - Why the window exists: `Engine::run_with_control` binds `Control`, and `Control` is dropped
   when the run returns (removing the endpoint and closing the listener). The `Engine`, which
   owns the `Store` and its `flock`, is dropped later, when the CLI finishes. A client arriving

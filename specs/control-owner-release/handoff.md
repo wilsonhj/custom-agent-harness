@@ -10,7 +10,8 @@
 ## Changed files
 
 - `crates/engine/tests/control.rs` — two tests reproducing the departing-owner race (T1)
-- `crates/engine/src/control.rs` — `open_after_owner_left`: bounded wait for the writer lock after the owner's endpoint fails, used by `status()` and `cancel_task()` (T2)
+- `crates/engine/src/control.rs` — `open_after_owner_left`: bounded wait for the writer lock after the owner's endpoint fails, used by `status()` and `cancel_task()`, capped by the caller's overall client deadline (T2, then the review fix)
+- `crates/engine/tests/control.rs` — `a_hung_owner_still_fails_within_the_client_timeout` (review fix)
 - `specs/control-owner-release/*` — this packet
 
 ## Implemented requirements
@@ -18,6 +19,7 @@
 - `eng status` at the end of a run — T1 (test), T2 (fix)
 - `eng cancel` at the end of a run — T1 (test), T2 (fix)
 - Wait bounded at 2 s, then the original connection error — T2
+- Total never past the 5 s client timeout — review fix
 
 ## Tests run and results
 
@@ -30,7 +32,10 @@
 | `cargo check -p harness-engine --tests --target aarch64-apple-darwin` (T2), same setup | pass | terminal output, 2026-12-11 |
 | CI `rust` job on the T2 commit `95d664c` | pass: `control` binary 5 passed, 1 ignored (both new tests and `stale_control_endpoint_is_removed_after_reacquiring_writer_lock` pass); no test failed in any binary; fmt, clippy and `check-deps.mjs` pass | job 149878043604 |
 | CI `verify` job on `95d664c` | pass | job 149878043997 |
-| `/codex:review` (T3) | not run: the codex plugin is not installed in this session | — |
+| Codex GitHub review of `1f0efc2` (independent review, T3) | 1 finding, P2: after a request that used the full 5 s `CLIENT_TIMEOUT`, the release wait added up to 2 s (about 7 s total). Confirmed and fixed (see the next rows) | PR #34 review thread |
+| CI `rust` job on `2e664d1` (timeout test only) | **fail, as intended**: `a_hung_owner_still_fails_within_the_client_timeout` reports `status took 7.015539584s`; the other 5 control tests pass | job 149882270265 |
+| CI `rust` job on the review-fix commit | see the pull request's checks | — |
+| `cargo fmt --check`, `cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings` (review fix) | pass | terminal output, 2026-12-11 |
 
 ## Known limitations
 
@@ -46,9 +51,10 @@
 
 ## Assumptions made
 
-- The bounded wait is 2 s, under the client's 5 s `CLIENT_TIMEOUT`, so a client never waits
-  longer than before in total for a dead owner.
+- The release wait is 2 s and is also capped by the caller's 5 s `CLIENT_TIMEOUT`, counted from
+  before the request. An earlier version of this assumption claimed the total never exceeded the
+  old behavior without that cap; Codex's review showed it could reach about 7 s.
 
 ## Exact next action
 
-Run T3 (`/codex:review`) on this branch's diff and record its findings here.
+Confirm the `rust` CI job passes on the review-fix commit, then request review.

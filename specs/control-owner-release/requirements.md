@@ -6,7 +6,8 @@
   the run's control endpoint already refuses connections, but its engine has not yet
   released the store's writer lock. Today they fail with `Control("Connection refused")`.
 - They wait at most 2 seconds for the writer lock in that case, polling every 25 ms, and then
-  return the original connection error, as today.
+  return the original connection error, as today. The wait never takes the whole call past
+  the 5 s client timeout: a hung endpoint still fails within it.
 - Nothing changes when the owner answers on its endpoint, or when no owner holds the lock.
 
 ## Non-goals
