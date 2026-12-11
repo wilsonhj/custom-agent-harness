@@ -22,6 +22,12 @@ const REQUEST_LIMIT: u64 = 64 * 1024;
 const RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a client waits for a departing owner's writer lock once that owner's endpoint
+/// has stopped answering. `run_with_control` drops its endpoint before the engine that holds
+/// the lock, and an `flock` stays held while any copy of its file description is open, so
+/// the lock can outlive the endpoint briefly. Kept well under `CLIENT_TIMEOUT`.
+const OWNER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const OWNER_RELEASE_POLL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusSnapshot {
@@ -64,12 +70,8 @@ pub async fn status(cfg: &EngineConfig) -> Result<StatusSnapshot, EngineError> {
                 Ok(Reply::Status(snapshot)) => Ok(snapshot),
                 Ok(Reply::Error(e)) => Err(error(e)),
                 Ok(_) => Err(error("unexpected status response")),
-                // The owner may have exited between the lock check and the connection.
-                Err(e) => match Engine::open(cfg.clone()).await {
-                    Ok(engine) => engine.status_snapshot(),
-                    Err(EngineError::Store(StoreError::Locked)) => Err(e),
-                    Err(e) => Err(e),
-                },
+                // The owner may be leaving: its endpoint is gone but its lock is not yet free.
+                Err(e) => open_after_owner_left(cfg, e).await?.status_snapshot(),
             }
         }
         Err(e) => Err(e),
@@ -102,14 +104,37 @@ pub async fn cancel_task(
                 Ok(Reply::Cancel(reply)) => Ok(*reply),
                 Ok(Reply::Error(e)) => Err(error(e)),
                 Ok(_) => Err(error("unexpected cancellation response")),
-                Err(e) => match Engine::open(cfg.clone()).await {
-                    Ok(engine) => engine.cancel_reply(command).await,
-                    Err(EngineError::Store(StoreError::Locked)) => Err(e),
-                    Err(e) => Err(e),
-                },
+                Err(e) => {
+                    open_after_owner_left(cfg, e)
+                        .await?
+                        .cancel_reply(command)
+                        .await
+                }
             }
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Opens the engine after the live owner's endpoint failed with `unreachable`. While the
+/// writer lock is still held, retries for up to [`OWNER_RELEASE_TIMEOUT`]; if it is still
+/// held then, the owner is not leaving and `unreachable` is returned, as before. Any other
+/// open error is returned at once.
+async fn open_after_owner_left(
+    cfg: &EngineConfig,
+    unreachable: EngineError,
+) -> Result<Engine, EngineError> {
+    let deadline = tokio::time::Instant::now() + OWNER_RELEASE_TIMEOUT;
+    loop {
+        match Engine::open(cfg.clone()).await {
+            Err(EngineError::Store(StoreError::Locked)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(unreachable);
+                }
+                tokio::time::sleep(OWNER_RELEASE_POLL).await;
+            }
+            result => return result,
+        }
     }
 }
 
