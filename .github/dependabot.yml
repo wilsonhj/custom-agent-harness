@@ -1,0 +1,47 @@
+# Scope and reasons: specs/dependency-updates/requirements.md.
+version: 2
+updates:
+  # The Cargo workspace (Cargo.toml + the committed Cargo.lock). Updates arrive
+  # as reviewable pull requests; nothing merges without a human.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: America/Los_Angeles
+    open-pull-requests-limit: 5
+    # A new release must be this old before a version update proposes it, so a
+    # hijacked or yanked crate has time to be caught upstream. Security updates
+    # are never delayed by this.
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+    ignore:
+      # Majors are migrations; review them as explicit packets, not routine bumps.
+      - dependency-name: "*"
+        update-types:
+          - version-update:semver-major
+    groups:
+      cargo-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # The SHA-pinned actions in .github/workflows. Dependabot moves the pinned
+  # SHA and its version comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: America/Los_Angeles
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"
