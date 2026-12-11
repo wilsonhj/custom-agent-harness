@@ -1,0 +1,26 @@
+[
+  {
+    "id": "T1",
+    "title": "Reproduce the departing-owner race in tests for status and cancel",
+    "owner_role": "implementer",
+    "worktree": "custom-agent-harness checkout, branch claude/control-owner-release",
+    "status": "Planned",
+    "depends_on": []
+  },
+  {
+    "id": "T2",
+    "title": "Bounded wait for the writer lock after the owner's endpoint fails",
+    "owner_role": "implementer",
+    "worktree": "custom-agent-harness checkout, branch claude/control-owner-release",
+    "status": "Planned",
+    "depends_on": ["T1"]
+  },
+  {
+    "id": "T3",
+    "title": "Independent review of T1-T2 diff (/codex:review)",
+    "owner_role": "reviewer",
+    "worktree": "custom-agent-harness checkout, branch claude/control-owner-release",
+    "status": "Planned",
+    "depends_on": ["T2"]
+  }
+]
