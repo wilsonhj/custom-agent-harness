@@ -1,4 +1,4 @@
-> This is the legacy Node pilot. The current flow is the Rust `eng` CLI: see the README Quick start.
+> This guide covers the legacy Linux Node pilot. For the Rust `eng` CLI and its execution limits, see [the Rust section of the README](../README.md#inspect-and-test-the-rust-spine).
 
 # Local evidence workflow (0.1 pilot)
 

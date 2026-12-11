@@ -2,16 +2,16 @@
 
 A prototype engineering control plane for Claude Code and Codex: keep the specification, candidate commit, verification results, review findings, and human decision together as durable artifacts.
 
-The repository currently has two distinct tracks. The default `main` branch contains a working **offline Linux evidence-workflow pilot**. This review branch also contains the **macOS Rust first slice from [PR #13](https://github.com/wilsonhj/custom-agent-harness/pull/13)**. Its CLI supports task metadata and policy checks; agent and verification execution is disabled until strong descendant containment exists. Authenticated Claude/Codex compatibility remains unverified.
+The default branch `main` contains both the **offline Linux evidence-workflow pilot** and the **first slice of the macOS Rust CLI**, developed in [PR #13](https://github.com/wilsonhj/custom-agent-harness/pull/13). The Rust CLI supports task metadata and policy checks. Agent and verification launches remain disabled until strong descendant containment is available. Authenticated Claude/Codex compatibility remains unverified.
 
-The Rust implementation and its review corrections are branch-specific; see the feature-packet handoff for exact revisions and verification evidence.
+The [feature-packet handoff](specs/rust-spine/handoff.md) records the Rust implementation's revisions, review fixes, and verification evidence.
 
 ## What works today
 
 | Track | Implemented scope | Current limits |
 |---|---|---|
 | Linux pilot on `main` | Isolated worktree; operator-configured worker, verifier, and reviewer processes; content-addressed evidence; signed human review attestation; durable handoff | Linux, Node 24, Git, SSH signing tools, and working Bubblewrap namespaces. No hosted-model adapter, task-phase approval, migration, or deployment execution. |
-| Rust spine in PR #13 | Task lifecycle and repair policy; Claude/Codex launch plans and stream parsers; process, sandbox, and Git modules; SQLite command log, hash-chained events, artifact store; engine and restart-recovery implementation | macOS-first development. Agent and verification launches fail closed with `containment_unavailable`; fake-agent end-to-end execution is also disabled. Adapter transcripts and authenticated compatibility remain unverified. |
+| Rust spine on `main` | Task lifecycle and repair policy; Claude/Codex launch plans and stream parsers; process, sandbox, and Git modules; SQLite command log, hash-chained events, artifact store; engine and restart-recovery implementation | macOS-first development. Agent and verification launches fail closed with `containment_unavailable`; fake-agent end-to-end execution is also disabled. Adapter transcripts and authenticated compatibility remain unverified. |
 | Company Brain | Separate [companion repository](https://github.com/wilsonhj/company-brain-starter) for company context and reviewed knowledge | Harness retrieval and knowledge-update integration are planned. No operational connection is established by this repository. |
 
 See the [Linux operator guide](docs/local-workflow.md) for the pilot's actual behavior and the [Rust design](docs/superpowers/specs/2026-11-09-unified-harness-design.md) for the proposed next system. Design documents and feature packets describe intent; their presence does not establish implementation or approval.
@@ -35,8 +35,8 @@ To prepare an actual pilot run, follow [operator configuration, execution, and h
 
 ## Inspect and test the Rust spine
 
-This review branch contains the first Rust CLI slice. It implements task creation,
-human decisions, execution, status, cancellation, audit verification and doctor.
+The Rust CLI on `main` implements task creation, human decisions, execution,
+status, cancellation, audit verification and doctor.
 Agent and verification launches currently fail with `containment_unavailable`:
 macOS process polling and responsibility links cannot guarantee every descendant
 remains tracked. `eng doctor` reports that failure and skips runtime version execution.
@@ -189,6 +189,6 @@ Company Brain is intended to supply versioned context, provenance, and reviewed 
 | [docs/architecture/approval-ledger.md](docs/architecture/approval-ledger.md) | Approval-ledger design |
 | [docs/architecture/release-gate.md](docs/architecture/release-gate.md) | Release and migration gate design |
 | [docs/security/data-egress.md](docs/security/data-egress.md) | Data-egress policy and unresolved deployment choices |
-| [PR #13 Rust crates](crates) | Rust implementation present on this review branch |
+| [Rust crates](crates) | Rust CLI and supporting libraries |
 
 Before contributing, read `AGENTS.md` and the relevant feature packet. Work in the assigned worktree, make the smallest scoped change, and report exact validation evidence. Agents cannot approve their own task phases or releases.

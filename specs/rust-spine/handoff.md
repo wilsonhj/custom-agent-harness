@@ -910,3 +910,19 @@ Decisions for review:
 
 Exact next action: a human reviews the three decisions above on the PR. Containment stays
 disabled, and no phase or release approval is implied.
+
+## Default-branch documentation correction (2026-11-22)
+
+The `483f630` merge of PR #18 put the Rust workspace and CLI on `main`
+alongside the Linux pilot. The README still described the Rust CLI as specific
+to the review branch. The pilot guide also pointed to a README section that
+did not exist.
+
+A static check against a snapshot of `483f630` reproduced both issues before
+the correction and passed afterward. The revised links resolve and
+`git diff --check` passes. The Rust and Node suites were not rerun for this
+documentation-only change.
+
+Exact next action: review the documentation diff. T13 still requires a
+separate feature packet and an owner decision on an R-11 containment backend
+before T11 live verification.
