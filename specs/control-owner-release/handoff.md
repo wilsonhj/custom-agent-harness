@@ -28,7 +28,8 @@
 | `cargo fmt --check` (T2) | pass | terminal output, 2026-12-11 |
 | `cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings` (T2), on Linux with a stub C compiler for the `libsqlite3-sys` build script | pass | terminal output, 2026-12-11 |
 | `cargo check -p harness-engine --tests --target aarch64-apple-darwin` (T2), same setup | pass | terminal output, 2026-12-11 |
-| CI `rust` job on the T2 commit | see the pull request's checks | — |
+| CI `rust` job on the T2 commit `95d664c` | pass: `control` binary 5 passed, 1 ignored (both new tests and `stale_control_endpoint_is_removed_after_reacquiring_writer_lock` pass); no test failed in any binary; fmt, clippy and `check-deps.mjs` pass | job 149878043604 |
+| CI `verify` job on `95d664c` | pass | job 149878043997 |
 | `/codex:review` (T3) | not run: the codex plugin is not installed in this session | — |
 
 ## Known limitations
@@ -50,4 +51,4 @@
 
 ## Exact next action
 
-Confirm the `rust` CI job passes on the T2 commit, then run T3 (`/codex:review`) and record its findings here.
+Run T3 (`/codex:review`) on this branch's diff and record its findings here.
