@@ -34,7 +34,8 @@
 | CI `verify` job on `95d664c` | pass | job 149878043997 |
 | Codex GitHub review of `1f0efc2` (independent review, T3) | 1 finding, P2: after a request that used the full 5 s `CLIENT_TIMEOUT`, the release wait added up to 2 s (about 7 s total). Confirmed and fixed (see the next rows) | PR #34 review thread |
 | CI `rust` job on `2e664d1` (timeout test only) | **fail, as intended**: `a_hung_owner_still_fails_within_the_client_timeout` reports `status took 7.015539584s`; the other 5 control tests pass | job 149882270265 |
-| CI `rust` job on the review-fix commit | see the pull request's checks | — |
+| CI `rust` job on the review-fix commit `0c67de3` | pass: all six `control` tests pass, including `a_hung_owner_still_fails_within_the_client_timeout`, both race tests and `stale_control_endpoint_is_removed_after_reacquiring_writer_lock`; no test failed in any binary | job 149883466124 |
+| CI `verify` job on `0c67de3` | pass | — |
 | `cargo fmt --check`, `cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings` (review fix) | pass | terminal output, 2026-12-11 |
 
 ## Known limitations
@@ -57,4 +58,4 @@
 
 ## Exact next action
 
-Confirm the `rust` CI job passes on the review-fix commit, then request review.
+Request human review of PR #34. After it merges, merge `main` into PR #33 (`claude/dependabot-updates`) so its `rust` job runs with this fix.
