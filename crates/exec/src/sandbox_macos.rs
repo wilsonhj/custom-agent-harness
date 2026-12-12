@@ -21,7 +21,9 @@
 //! with an allow on a child (the worktree, a task home stored under the state directory), and a
 //! deny on a grandchild (`<worktree>/.claude`) win again.
 //!
-//! Reads are allowed outside the denied trees, and [`default_read_deny`] denies the whole real
+//! Reads are allowed outside the denied trees; [`SYSTEM_READ_DENY`] (other users, volumes,
+//! system secret stores; added by [`resolve`] to every profile) and [`default_read_deny`] deny
+//! trees. [`default_read_deny`] denies the whole real
 //! `$HOME`, so inside it only the worktree, the task home and `read_allow_extra` are readable.
 //! The directories above an allowed root that lie in a denied tree get metadata reads only
 //! (`stat`, not listing): resolving a path (`realpath`, which Node does for every module) looks
@@ -58,8 +60,14 @@ pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// an IPC channel out of the sandbox.
 ///
 /// File reads are not listed here: the profile allows every read and then denies specific
-/// trees (the whole `$HOME`, state, Git metadata, repository agent configuration), because the
-/// CLIs read widely across the system to start.
+/// trees (the whole `$HOME`, state, Git metadata, repository agent configuration, and the
+/// system trees of [`SYSTEM_READ_DENY`]), because the CLIs read widely across the system to
+/// start.
+///
+/// `com.apple.SecurityServer` is the one entry that widens exposure beyond the run's own
+/// files: it lets a sandboxed process ask the Keychain daemon for items its code signature or
+/// access list permits (design §6.3, UNVERIFIED). See the handoff note for how it could be
+/// narrowed.
 pub const MACH_LOOKUP_ALLOW: &[&str] = &[
     "com.apple.system.opendirectoryd.libinfo",
     "com.apple.system.opendirectoryd.membership",
@@ -68,6 +76,33 @@ pub const MACH_LOOKUP_ALLOW: &[&str] = &[
     "com.apple.SecurityServer",
     "com.apple.ocspd",
     "com.apple.bsd.dirhelper",
+];
+
+/// System trees outside `$HOME` that hold other users' data, external or network volumes, or
+/// system secret stores. The profile allows every read and then denies these (and the `$HOME`
+/// and state trees of [`default_read_deny`]), so a prompt-injected agent cannot read other
+/// users' home directories, `/Volumes` mounts, the system keychains, the system databases
+/// (`/private/var/db`), root's home or `/Library/Application Support`.
+///
+/// [`resolve`] adds them to every profile, whatever its `read_deny`, so a caller cannot forget
+/// them. Because the most specific path wins, a worktree or task home that lives under one of
+/// them (for example under `/Users` or on a `/Volumes` disk) stays readable.
+pub const SYSTEM_READ_DENY: &[&str] = &[
+    "/Users",
+    "/Volumes",
+    "/Library/Keychains",
+    "/Library/Application Support",
+    "/private/var/db",
+    "/private/var/root",
+];
+
+/// Subtrees of [`SYSTEM_READ_DENY`] that the CLIs and system libraries read to run (time zone
+/// data, code-signature and trust data). Re-allowed when present; they hold no user data.
+pub const SYSTEM_READ_REALLOW: &[&str] = &[
+    "/private/var/db/timezone",
+    "/private/var/db/DetachedSignatures",
+    "/private/var/db/mds",
+    "/private/var/db/dyld",
 ];
 
 /// Profile used by [`probe`]: everything denied except running `/usr/bin/true`.
@@ -234,21 +269,38 @@ pub fn default_read_deny(
 }
 
 /// Resolves every path in `p` to its real path. See the module documentation.
+///
+/// [`SYSTEM_READ_DENY`] is appended to the denied trees of every profile, and the existing
+/// entries of [`SYSTEM_READ_REALLOW`] to its allowed extras.
 pub fn resolve(p: &SandboxProfile) -> Result<ResolvedProfile, ProfileError> {
+    let mut read_deny: Vec<String> = p
+        .read_deny
+        .iter()
+        .map(|d| resolve_maybe_missing(d))
+        .collect::<Result<_, _>>()?;
+    for tree in SYSTEM_READ_DENY {
+        let real = resolve_maybe_missing(Path::new(tree))?;
+        if !read_deny.contains(&real) {
+            read_deny.push(real);
+        }
+    }
+    let mut read_allow_extra: Vec<String> = p
+        .read_allow_extra
+        .iter()
+        .map(|a| resolve_existing(a))
+        .collect::<Result<_, _>>()?;
+    for tree in SYSTEM_READ_REALLOW {
+        let real = resolve_existing(Path::new(tree)).ok();
+        if let Some(real) = real.filter(|r| !read_allow_extra.contains(r)) {
+            read_allow_extra.push(real);
+        }
+    }
     Ok(ResolvedProfile {
         worktree: resolve_existing(&p.worktree)?,
         worktree_writable: p.worktree_writable,
         task_home: resolve_existing(&p.task_home)?,
-        read_deny: p
-            .read_deny
-            .iter()
-            .map(|d| resolve_maybe_missing(d))
-            .collect::<Result<_, _>>()?,
-        read_allow_extra: p
-            .read_allow_extra
-            .iter()
-            .map(|a| resolve_existing(a))
-            .collect::<Result<_, _>>()?,
+        read_deny,
+        read_allow_extra,
         network: p.network,
     })
 }

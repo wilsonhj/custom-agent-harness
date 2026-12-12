@@ -418,3 +418,27 @@ fn network_none_blocks_loopback_and_remote() {
     let o = run(&p, &["/usr/bin/nc", "-vz", "-G", "2", "192.0.2.1", "443"]);
     assert!(denied(&o), "remote: {o:?}");
 }
+
+#[test]
+fn system_secret_trees_outside_home_are_unreadable() {
+    let f = fixture();
+    let p = profile(&f);
+    // World-readable on a default macOS install.
+    for target in [
+        "/Library/Keychains/System.keychain",
+        "/private/var/db/auth.db",
+    ] {
+        if Path::new(target).exists() {
+            let o = run(&p, &["/bin/cat", target]);
+            assert!(denied(&o), "{target}: {o:?}");
+        }
+    }
+    for dir in ["/Users", "/Volumes", "/Library/Application Support"] {
+        let o = run(&p, &["/bin/ls", dir]);
+        assert!(denied(&o), "{dir}: {o:?}");
+    }
+    // Runtime basics still work.
+    assert!(ok(&run(&p, &["/bin/cat", "/etc/hosts"])));
+    assert!(ok(&run(&p, &["/bin/ls", "/usr/bin"])));
+    assert!(ok(&sh(&p, "date >/dev/null")));
+}
