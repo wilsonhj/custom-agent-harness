@@ -292,3 +292,55 @@ fn wrap_prefixes_sandbox_exec_and_adds_proxy_env() {
     let no_net = wrap(&p, original).unwrap();
     assert!(no_net.env.iter().all(|(k, _)| k != "HTTPS_PROXY"));
 }
+
+/// Real path of a system location, as `resolve` records it (the location need not exist).
+fn real(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string())
+}
+
+#[test]
+fn system_trees_outside_home_are_denied_for_every_profile() {
+    // Even a profile whose caller passes no read_deny must not leave other users' homes,
+    // external volumes or system secret stores readable (security finding: global file-read*).
+    let (_tmp, wt, home) = dirs();
+    let resolved = resolve(&profile(&wt, &home)).unwrap();
+    for tree in [
+        "/Users",
+        "/Volumes",
+        "/Library/Keychains",
+        "/Library/Application Support",
+        "/private/var/db",
+        "/private/var/root",
+    ] {
+        assert!(
+            resolved.read_deny.contains(&real(tree)),
+            "{tree} missing from {:?}",
+            resolved.read_deny
+        );
+    }
+}
+
+#[test]
+fn system_denies_are_parameters_and_precede_the_worktree_allow() {
+    // The worktree may itself live under /Users or /Volumes: its allow must come after the
+    // broader deny so the more specific rule wins.
+    let (_tmp, wt, home) = dirs();
+    let resolved = resolve(&profile(&wt, &home)).unwrap();
+    let text = resolved.render();
+    assert!(!text.contains("/Users"), "paths must not appear in text");
+    let params = resolved.params();
+    let idx = |value: &str| {
+        let name = &params.iter().find(|(_, v)| v == value).unwrap().0;
+        text.find(&format!("(param \"{name}\")")).unwrap()
+    };
+    let wt_allow = text
+        .find("(allow file-read* (subpath (param \"WT\")))")
+        .unwrap();
+    // Depth ordering: a deny on a shallower path than the worktree is emitted first.
+    let users_deny = idx(&real("/Users"));
+    if Path::new(&resolved.worktree).starts_with(real("/Users")) {
+        assert!(users_deny < wt_allow);
+    }
+}
